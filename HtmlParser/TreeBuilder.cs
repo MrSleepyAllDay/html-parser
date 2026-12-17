@@ -1,0 +1,522 @@
+using System.Text;
+
+namespace HtmlParser;
+
+/// <summary>
+/// Tree construction (spec 13.2.6). Drives <see cref="Tokenizer"/> and builds a <see cref="Document"/>.
+/// Scripting is not executed: a script element's contents are parsed as text and nothing runs.
+/// </summary>
+public sealed partial class Parser
+{
+    public enum Mode
+    {
+        Initial, BeforeHtml, BeforeHead, InHead, InHeadNoscript, AfterHead, InBody, Text,
+        InTable, InTableText, InCaption, InColumnGroup, InTableBody, InRow, InCell, InTemplate,
+        AfterBody, InFrameset, AfterFrameset, AfterAfterBody, AfterAfterFrameset,
+    }
+
+    // ---- parse state (13.2.4) ------------------------------------------------------------------
+
+    readonly Tokenizer tk;
+    readonly Document doc = new();
+    readonly List<Element> open = new();              // stack of open elements: [0] is topmost
+    readonly List<Element?> formatting = new();       // active formatting elements; null is a marker
+    readonly List<Mode> templateModes = new();
+    readonly List<Token> pendingTableChars = new();
+
+    Mode mode = Mode.Initial, originalMode;
+    Element? head, form, context;
+    bool framesetOk = true, fosterParenting, ignoreNextLf, stopped, reprocess;
+
+    public bool Scripting { get; init; }
+
+    /// <summary>The encoding name a &lt;meta&gt; asked for, if any; <see cref="ParseBytes(byte[], string?, bool)"/> acts on it.</summary>
+    public string? RequestedEncoding { get; private set; }
+
+    /// <summary>Spec: a meta element's charset attribute, or its Content-Type pragma.</summary>
+    void NoteMetaEncoding(Token t)
+    {
+        if (RequestedEncoding is not null) return;
+
+        var label = t.Attrs?.Find(a => a.Name == "charset").Value;
+        if (label is null)
+        {
+            var httpEquiv = t.Attrs?.Find(a => a.Name == "http-equiv").Value;
+            var content = t.Attrs?.Find(a => a.Name == "content").Value;
+            if (content is not null && string.Equals(httpEquiv, "content-type", StringComparison.OrdinalIgnoreCase))
+                label = Sniffing.ExtractCharsetFromContentType(content);
+        }
+
+        if (label is not null && HtmlEncoding.NameForLabel(label) is { } name) RequestedEncoding = name;
+    }
+    public List<string> Errors => tk.Errors;
+
+    Element CurrentNode => open[^1];
+    Element AdjustedCurrentNode => Fragment && open.Count == 1 ? context! : CurrentNode;
+    bool Fragment => context is not null;
+
+    /// <summary>Spec: "the parser is parsing template contents" — true inside a template, fragment case included.</summary>
+    bool InTemplateContents => open.Exists(e => e.Is("template")) || (Fragment && templateModes.Count > 0);
+
+    Parser(string input) => tk = new Tokenizer(input);
+
+    // ---- entry points --------------------------------------------------------------------------
+
+    public static Document Parse(string html, bool scripting = true) => Parse(html, scripting, out _);
+
+    public static Document Parse(string html, bool scripting, out List<string> errors)
+    {
+        var p = new Parser(html) { Scripting = scripting };
+        p.Run();
+        errors = p.Errors;
+        return p.doc;
+    }
+
+    /// <summary>
+    /// Parses bytes: sniffs the encoding (BOM, transport charset, prescan, fallback), decodes and parses.
+    /// A &lt;meta&gt; past the prescan's 1024 bytes that names another encoding causes one re-parse,
+    /// which is the spec's "change the encoding" step.
+    /// </summary>
+    public static Document ParseBytes(byte[] bytes, string? transportCharset = null, bool scripting = true) =>
+        ParseBytes(bytes, transportCharset, scripting, out _, out _);
+
+    public static Document ParseBytes(byte[] bytes, string? transportCharset, bool scripting,
+                                      out string encodingUsed, out List<string> errors)
+    {
+        var sniffed = Sniffing.Sniff(bytes, transportCharset);
+        var name = sniffed.Name;
+
+        for (var attempt = 0; ; attempt++)
+        {
+            var parser = new Parser(HtmlEncoding.Decode(bytes, name)) { Scripting = scripting };
+            parser.Run();
+
+            if (attempt == 0 && sniffed.Confidence == EncodingConfidence.Tentative
+                && parser.RequestedEncoding is { } requested
+                && ChangeEncoding(requested, name) is { } changed)
+            {
+                name = changed;
+                continue;
+            }
+
+            encodingUsed = name;
+            errors = parser.Errors;
+            return parser.doc;
+        }
+    }
+
+    public static Document ParseFile(string path, string? transportCharset = null, bool scripting = true) =>
+        ParseBytes(File.ReadAllBytes(path), transportCharset, scripting);
+
+    /// <summary>Spec: "change the encoding". Returns the encoding to re-parse with, or null to keep the current one.</summary>
+    internal static string? ChangeEncoding(string requested, string current)
+    {
+        if (requested is HtmlEncoding.Utf16Le or HtmlEncoding.Utf16Be) requested = HtmlEncoding.Utf8;
+        if (requested == HtmlEncoding.XUserDefined) requested = HtmlEncoding.Windows1252;
+        if (requested == current) return null;
+        if (current is HtmlEncoding.Utf16Le or HtmlEncoding.Utf16Be) return null;   // UTF-16 cannot be overridden
+        return requested;
+    }
+
+    /// <summary>The HTML fragment parsing algorithm (13.4). Returns the context element's new children.</summary>
+    public static List<Node> ParseFragment(string html, Element contextElement, bool scripting = true) =>
+        ParseFragment(html, contextElement, scripting, out _);
+
+    public static List<Node> ParseFragment(string html, Element contextElement, bool scripting, out List<string> errors)
+    {
+        var p = new Parser(html) { Scripting = scripting };
+        p.InitFragment(contextElement);
+        p.Run();
+        errors = p.Errors;
+        return p.open[0].Children.ToList();
+    }
+
+    void InitFragment(Element ctx)
+    {
+        context = ctx;
+        doc.Mode = "no-quirks";
+        tk.State = ctx.Namespace != Ns.Html ? State.Data : ctx.Name switch
+        {
+            "title" or "textarea" => State.Rcdata,
+            "style" or "xmp" or "iframe" or "noembed" or "noframes" => State.Rawtext,
+            "noscript" when Scripting => State.Rawtext,
+            "script" => State.ScriptData,
+            "plaintext" => State.Plaintext,
+            _ => State.Data,
+        };
+
+        var root = new Element("html");
+        doc.Append(root);
+        open.Add(root);
+        if (ctx.Is("template")) templateModes.Add(Mode.InTemplate);
+
+        // The form element pointer is seeded from the context element's ancestors.
+        for (Node? e = ctx; e is not null; e = e.Parent)
+            if (e is Element { Namespace: Ns.Html, Name: "form" } f) { form = f; break; }
+
+        ResetInsertionMode();
+    }
+
+    void Run()
+    {
+        foreach (var token in tk.Run())
+        {
+            var t = token;
+            if (ignoreNextLf)
+            {
+                ignoreNextLf = false;
+                if (t.Kind == TokenKind.Character && t.Data == "\n") continue;
+            }
+
+            ack = false;
+            do { reprocess = false; Dispatch(t); } while (reprocess);
+            if (t.SelfClosing && !ack) Error("non-void-html-element-start-tag-with-trailing-solidus");
+            if (stopped) break;
+
+            // The tokenizer has not read past this token yet, so CDATA support can still be set for it.
+            tk.AllowCdata = open.Count > 0 && AdjustedCurrentNode.Namespace != Ns.Html;
+        }
+
+        UpdateSelectedContents();
+    }
+
+    /// <summary>
+    /// A select's selected option mirrors its children into the select's selectedcontent element
+    /// (spec: the option element's "children parsed" steps). Run once the tree is complete, since the
+    /// result only depends on the finished tree.
+    /// </summary>
+    void UpdateSelectedContents()
+    {
+        foreach (var select in doc.Descendants().OfType<Element>().Where(e => e.Is("select")))
+        {
+            var target = select.Descendants().OfType<Element>().FirstOrDefault(e => e.Is("selectedcontent"));
+            if (target is null) continue;
+
+            var options = select.Descendants().OfType<Element>().Where(e => e.Is("option")).ToList();
+            var selected = options.LastOrDefault(o => o["selected"] is not null) ?? options.FirstOrDefault();
+
+            foreach (var child in target.Children.ToList()) child.Remove();
+            if (selected is null) continue;
+            foreach (var child in selected.Children) target.Append(child.DeepClone());
+        }
+    }
+
+    // ---- tree construction dispatcher ------------------------------------------------------------
+
+    void Dispatch(Token t)
+    {
+        var adjusted = open.Count == 0 ? null : AdjustedCurrentNode;
+        var useHtmlRules =
+            adjusted is null
+            || adjusted.Namespace == Ns.Html
+            || (IsMathMlTextIntegrationPoint(adjusted) && t.Kind == TokenKind.StartTag && t.Data is not ("mglyph" or "malignmark"))
+            || (IsMathMlTextIntegrationPoint(adjusted) && t.Kind == TokenKind.Character)
+            || (adjusted.Namespace == Ns.MathML && adjusted.Name == "annotation-xml"
+                && t.Kind == TokenKind.StartTag && t.Data == "svg")
+            || (IsHtmlIntegrationPoint(adjusted) && t.Kind is TokenKind.StartTag or TokenKind.Character)
+            || t.Kind == TokenKind.Eof;
+
+        if (useHtmlRules) HandleHtml(t); else HandleForeign(t);
+    }
+
+    static bool IsMathMlTextIntegrationPoint(Element e) =>
+        e.Namespace == Ns.MathML && e.Name is "mi" or "mo" or "mn" or "ms" or "mtext";
+
+    static bool IsHtmlIntegrationPoint(Element e) =>
+        (e.Namespace == Ns.MathML && e.Name == "annotation-xml"
+            && (e["encoding"] ?? "").ToLowerInvariant() is "text/html" or "application/xhtml+xml")
+        || (e.Namespace == Ns.Svg && e.Name is "foreignObject" or "desc" or "title");
+
+    // ---- element categories -----------------------------------------------------------------------
+
+    static readonly HashSet<string> SpecialHtml = new()
+    {
+        "address", "applet", "area", "article", "aside", "base", "basefont", "bgsound", "blockquote",
+        "body", "br", "button", "caption", "center", "col", "colgroup", "dd", "details", "dir", "div",
+        "dl", "dt", "embed", "fieldset", "figcaption", "figure", "footer", "form", "frame", "frameset",
+        "h1", "h2", "h3", "h4", "h5", "h6", "head", "header", "hgroup", "hr", "html", "iframe", "img",
+        "input", "keygen", "li", "link", "listing", "main", "marquee", "menu", "meta", "nav", "noembed",
+        "noframes", "noscript", "object", "ol", "p", "param", "plaintext", "pre", "script", "search",
+        "section", "select", "source", "style", "summary", "table", "tbody", "td", "template", "textarea",
+        "tfoot", "th", "thead", "title", "tr", "track", "ul", "wbr", "xmp",
+    };
+
+    static readonly string[] FormattingNames =
+        { "a", "b", "big", "code", "em", "font", "i", "nobr", "s", "small", "strike", "strong", "tt", "u" };
+
+    static bool IsSpecial(Element e) => e.Namespace switch
+    {
+        Ns.Html => SpecialHtml.Contains(e.Name),
+        Ns.MathML => e.Name is "mi" or "mo" or "mn" or "ms" or "mtext" or "annotation-xml",
+        Ns.Svg => e.Name is "foreignObject" or "desc" or "title",
+        _ => false,
+    };
+
+    // ---- scopes ------------------------------------------------------------------------------------
+
+    static readonly string[] BaseScope =
+        { "applet", "caption", "html", "table", "td", "th", "marquee", "object", "select", "template" };
+
+    static bool IsScopeBoundary(Element e, string[] extra) =>
+        (e.Namespace == Ns.Html && (Array.IndexOf(BaseScope, e.Name) >= 0 || Array.IndexOf(extra, e.Name) >= 0))
+        || (e.Namespace == Ns.MathML && e.Name is "mi" or "mo" or "mn" or "ms" or "mtext" or "annotation-xml")
+        || (e.Namespace == Ns.Svg && e.Name is "foreignObject" or "desc" or "title");
+
+    bool InScope(string name, params string[] extra)
+    {
+        for (var i = open.Count - 1; i >= 0; i--)
+        {
+            if (open[i].Is(name)) return true;
+            if (IsScopeBoundary(open[i], extra)) return false;
+        }
+        return false;
+    }
+
+    bool InScope(Element target, params string[] extra)
+    {
+        for (var i = open.Count - 1; i >= 0; i--)
+        {
+            if (open[i] == target) return true;
+            if (IsScopeBoundary(open[i], extra)) return false;
+        }
+        return false;
+    }
+
+    bool InListItemScope(string name) => InScope(name, "ol", "ul");
+    bool InButtonScope(string name) => InScope(name, "button");
+
+    bool InTableScope(string name)
+    {
+        for (var i = open.Count - 1; i >= 0; i--)
+        {
+            if (open[i].Is(name)) return true;
+            if (open[i].IsOneOf("html", "table", "template")) return false;
+        }
+        return false;
+    }
+
+    // ---- inserting nodes (13.2.6.1) -----------------------------------------------------------------
+
+    (Node Parent, Node? Before) AppropriatePlace(Element? overrideTarget = null)
+    {
+        var target = overrideTarget ?? CurrentNode;
+        Node parent = target;
+        Node? before = null;
+
+        if (fosterParenting && target.IsOneOf("table", "tbody", "tfoot", "thead", "tr"))
+        {
+            var lastTemplate = open.FindLastIndex(e => e.Is("template"));
+            var lastTable = open.FindLastIndex(e => e.Is("table"));
+            if (lastTemplate >= 0 && (lastTable < 0 || lastTemplate > lastTable))
+                return (open[lastTemplate].Content!, null);
+            if (lastTable < 0) return (open[0], null);           // fragment case
+            if (open[lastTable].Parent is not null) return (open[lastTable].Parent!, open[lastTable]);
+            parent = open[lastTable - 1];
+        }
+
+        if (parent is Element { Content: not null } tpl) return (tpl.Content, null);
+        return (parent, before);
+    }
+
+    Element CreateElementForToken(Token t, string ns, Node intendedParent)
+    {
+        var e = new Element(t.Data, ns);
+        foreach (var a in t.Attrs ?? new List<(string, string)>())
+            e.AddAttribute(new Attr(a.Item1, a.Item2));
+
+        if (form is not null && !open.Exists(x => x.Is("template"))
+            && (!e.IsOneOf("button", "fieldset", "input", "object", "output", "select", "textarea")
+                || e["form"] is null)
+            && IsFormAssociated(e))
+            e.Form = form;
+
+        return e;
+    }
+
+    static bool IsFormAssociated(Element e) =>
+        e.IsOneOf("button", "fieldset", "input", "object", "output", "select", "textarea", "img");
+
+    Element InsertHtmlElement(Token t) => InsertForeignElement(t, Ns.Html);
+
+    Element InsertForeignElement(Token t, string ns)
+    {
+        var place = AppropriatePlace();
+        var e = CreateElementForToken(t, ns, place.Parent);
+        place.Parent.InsertBefore(e, place.Before);
+        open.Add(e);
+        return e;
+    }
+
+    void InsertCharacters(string s)
+    {
+        var place = AppropriatePlace();
+        if (place.Parent is Document) return;
+
+        var index = place.Before is null ? place.Parent.Children.Count : place.Parent.Children.IndexOf(place.Before);
+        if (index > 0 && place.Parent.Children[index - 1] is Text t) t.Data.Append(s);
+        else place.Parent.InsertBefore(new Text(s), place.Before);
+    }
+
+    void InsertComment(Token t, (Node Parent, Node? Before)? at = null)
+    {
+        var place = at ?? AppropriatePlace();
+        place.Parent.InsertBefore(new Comment(t.Data), place.Before);
+    }
+
+    void InsertProcessingInstruction(Token t, (Node Parent, Node? Before)? at = null)
+    {
+        var place = at ?? AppropriatePlace();
+        place.Parent.InsertBefore(new ProcessingInstruction(t.Data, t.InstructionData), place.Before);
+    }
+
+    /// <summary>Spec: "parsing elements that contain only text" (RCDATA / RAWTEXT).</summary>
+    void ParseTextElement(Token t, State rawState)
+    {
+        InsertHtmlElement(t);
+        tk.State = rawState;
+        originalMode = mode;
+        mode = Mode.Text;
+    }
+
+    // ---- implied end tags ----------------------------------------------------------------------------
+
+    static readonly string[] Implied = { "dd", "dt", "li", "optgroup", "option", "p", "rb", "rp", "rt", "rtc" };
+
+    void GenerateImpliedEndTags(string? except = null)
+    {
+        while (CurrentNode.Namespace == Ns.Html && Array.IndexOf(Implied, CurrentNode.Name) >= 0
+               && CurrentNode.Name != except)
+            open.RemoveAt(open.Count - 1);
+    }
+
+    void GenerateImpliedEndTagsThoroughly()
+    {
+        while (CurrentNode.IsOneOf("caption", "colgroup", "dd", "dt", "li", "optgroup", "option", "p",
+                                   "rb", "rp", "rt", "rtc", "tbody", "td", "tfoot", "th", "thead", "tr"))
+            open.RemoveAt(open.Count - 1);
+    }
+
+    void ClosePElement()
+    {
+        GenerateImpliedEndTags("p");
+        if (!CurrentNode.Is("p")) Error("unclosed-elements-in-p");
+        PopUntil("p");
+    }
+
+    void PopUntil(string name)
+    {
+        while (open.Count > 0)
+        {
+            var e = open[^1];
+            open.RemoveAt(open.Count - 1);
+            if (e.Is(name)) break;
+        }
+    }
+
+    void PopUntil(Element target)
+    {
+        while (open.Count > 0)
+        {
+            var e = open[^1];
+            open.RemoveAt(open.Count - 1);
+            if (e == target) break;
+        }
+    }
+
+    // ---- active formatting elements (13.2.4.3) ----------------------------------------------------------
+
+    void PushFormatting(Element e)
+    {
+        var count = 0;
+        for (var i = formatting.Count - 1; i >= 0; i--)
+        {
+            if (formatting[i] is null) break;
+            var o = formatting[i]!;
+            if (o.Name == e.Name && o.Namespace == e.Namespace && SameAttributes(o, e) && ++count == 3)
+            {
+                formatting.RemoveAt(i);
+                break;
+            }
+        }
+        formatting.Add(e);
+    }
+
+    static bool SameAttributes(Element a, Element b) =>
+        a.Attributes.Count == b.Attributes.Count
+        && a.Attributes.All(x => b.Attributes.Any(y => y.QualifiedName == x.QualifiedName && y.Value == x.Value));
+
+    void ReconstructFormatting()
+    {
+        if (formatting.Count == 0) return;
+        if (formatting[^1] is null || open.Contains(formatting[^1]!)) return;
+
+        var i = formatting.Count - 1;
+        while (i > 0 && formatting[i - 1] is not null && !open.Contains(formatting[i - 1]!)) i--;
+
+        for (; i < formatting.Count; i++)
+        {
+            var entry = formatting[i]!;
+            var clone = CloneForInsertion(entry);
+            formatting[i] = clone;
+        }
+    }
+
+    Element CloneForInsertion(Element source)
+    {
+        var place = AppropriatePlace();
+        var clone = new Element(source.Name, source.Namespace) { Form = source.Form };
+        foreach (var a in source.Attributes) clone.AddAttribute(a);
+        place.Parent.InsertBefore(clone, place.Before);
+        open.Add(clone);
+        return clone;
+    }
+
+    void ClearFormattingToMarker()
+    {
+        while (formatting.Count > 0)
+        {
+            var last = formatting[^1];
+            formatting.RemoveAt(formatting.Count - 1);
+            if (last is null) break;
+        }
+    }
+
+    // ---- reset the insertion mode appropriately -----------------------------------------------------------
+
+    void ResetInsertionMode()
+    {
+        for (var i = open.Count - 1; i >= 0; i--)
+        {
+            var node = open[i];
+            var last = i == 0;
+            if (last && Fragment) node = context!;
+
+            if (node.IsOneOf("td", "th") && !last) { mode = Mode.InCell; return; }
+            if (node.Is("tr")) { mode = Mode.InRow; return; }
+            if (node.IsOneOf("tbody", "thead", "tfoot")) { mode = Mode.InTableBody; return; }
+            if (node.Is("caption")) { mode = Mode.InCaption; return; }
+            if (node.Is("colgroup")) { mode = Mode.InColumnGroup; return; }
+            if (node.Is("table")) { mode = Mode.InTable; return; }
+            if (node.Is("template")) { mode = templateModes[^1]; return; }
+            if (node.Is("head") && !last) { mode = Mode.InHead; return; }
+            if (node.Is("body")) { mode = Mode.InBody; return; }
+            if (node.Is("frameset")) { mode = Mode.InFrameset; return; }
+            if (node.Is("html")) { mode = head is null ? Mode.BeforeHead : Mode.AfterHead; return; }
+            if (last) { mode = Mode.InBody; return; }
+        }
+        mode = Mode.InBody;
+    }
+
+    void PushTemplateMode()
+    {
+        // The namespace of the template's contents decides the mode; only HTML content uses "in template".
+        var ns = open.Count > 1 ? open[^2].Namespace : Ns.Html;
+        var m = ns == Ns.Html ? Mode.InTemplate : Mode.InBody;
+        templateModes.Add(m);
+        mode = m;
+    }
+
+    void StopParsing() => stopped = true;
+
+    static bool IsWhitespace(string s) => s.All(c => c is '\t' or '\n' or '\f' or '\r' or ' ');
+}

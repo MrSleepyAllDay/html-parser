@@ -1,0 +1,52 @@
+﻿
+Microsoft Visual Studio Solution File, Format Version 12.00
+# Visual Studio Version 17
+VisualStudioVersion = 17.0.31903.59
+MinimumVisualStudioVersion = 10.0.40219.1
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "HtmlParser", "HtmlParser\HtmlParser.csproj", "{106251BC-9C6D-416E-B871-CABA3A99555D}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "TokenizerTests", "TokenizerTests\TokenizerTests.csproj", "{C1C5080C-288B-4807-A8D4-75C34B6F6595}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "TreeTests", "TreeTests\TreeTests.csproj", "{8003A8B9-FFD4-493B-96D2-7E527DE146C7}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "SelectorTests", "SelectorTests\SelectorTests.csproj", "{53A05615-3125-43AB-A03F-E815BA9857C4}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "EncodingTests", "EncodingTests\EncodingTests.csproj", "{EB584613-ACF3-4D1C-9C7E-8C9BBEA3897D}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Smoke", "Smoke\Smoke.csproj", "{680E1850-9CCA-48AD-A50E-3C9F15EA6D29}"
+EndProject
+Global
+	GlobalSection(SolutionConfigurationPlatforms) = preSolution
+		Debug|Any CPU = Debug|Any CPU
+		Release|Any CPU = Release|Any CPU
+	EndGlobalSection
+	GlobalSection(SolutionProperties) = preSolution
+		HideSolutionNode = FALSE
+	EndGlobalSection
+	GlobalSection(ProjectConfigurationPlatforms) = postSolution
+		{106251BC-9C6D-416E-B871-CABA3A99555D}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{106251BC-9C6D-416E-B871-CABA3A99555D}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{106251BC-9C6D-416E-B871-CABA3A99555D}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{106251BC-9C6D-416E-B871-CABA3A99555D}.Release|Any CPU.Build.0 = Release|Any CPU
+		{C1C5080C-288B-4807-A8D4-75C34B6F6595}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{C1C5080C-288B-4807-A8D4-75C34B6F6595}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{C1C5080C-288B-4807-A8D4-75C34B6F6595}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{C1C5080C-288B-4807-A8D4-75C34B6F6595}.Release|Any CPU.Build.0 = Release|Any CPU
+		{8003A8B9-FFD4-493B-96D2-7E527DE146C7}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{8003A8B9-FFD4-493B-96D2-7E527DE146C7}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{8003A8B9-FFD4-493B-96D2-7E527DE146C7}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{8003A8B9-FFD4-493B-96D2-7E527DE146C7}.Release|Any CPU.Build.0 = Release|Any CPU
+		{53A05615-3125-43AB-A03F-E815BA9857C4}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{53A05615-3125-43AB-A03F-E815BA9857C4}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{53A05615-3125-43AB-A03F-E815BA9857C4}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{53A05615-3125-43AB-A03F-E815BA9857C4}.Release|Any CPU.Build.0 = Release|Any CPU
+		{EB584613-ACF3-4D1C-9C7E-8C9BBEA3897D}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{EB584613-ACF3-4D1C-9C7E-8C9BBEA3897D}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{EB584613-ACF3-4D1C-9C7E-8C9BBEA3897D}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{EB584613-ACF3-4D1C-9C7E-8C9BBEA3897D}.Release|Any CPU.Build.0 = Release|Any CPU
+		{680E1850-9CCA-48AD-A50E-3C9F15EA6D29}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{680E1850-9CCA-48AD-A50E-3C9F15EA6D29}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{680E1850-9CCA-48AD-A50E-3C9F15EA6D29}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{680E1850-9CCA-48AD-A50E-3C9F15EA6D29}.Release|Any CPU.Build.0 = Release|Any CPU
+	EndGlobalSection
+EndGlobal

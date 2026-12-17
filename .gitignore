@@ -1,0 +1,10 @@
+bin/
+obj/
+artifacts/
+*.user
+
+# Test corpora, fetched by CI (see README)
+/html5lib-tests/
+/wpt/
+/.vs/HtmlParser
+/.github/workflows

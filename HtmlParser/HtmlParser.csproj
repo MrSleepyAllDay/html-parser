@@ -1,0 +1,58 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <!-- netstandard2.0 keeps .NET Framework 4.6.1+ and Mono in reach; the library has no package dependencies. -->
+    <TargetFrameworks>netstandard2.0;net8.0</TargetFrameworks>
+    <LangVersion>12.0</LangVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <!-- Public members are documented where it helps; this stops the build failing over the rest. -->
+    <NoWarn>$(NoWarn);CS1591</NoWarn>
+  </PropertyGroup>
+
+  <PropertyGroup Label="Package">
+    <!-- TODO before publishing: package ids are global on nuget.org, so prefix this with your own
+         name or organisation (for example Contoso.HtmlParser) and check that it is free. -->
+    <PackageId>$(AssemblyName)</PackageId>
+    <Version>1.0.0</Version>
+    <Authors>Your Name</Authors>                      <!-- TODO -->
+    <Company>Your Name</Company>                      <!-- TODO -->
+    <Copyright>Copyright (c) 2026 Your Name</Copyright>  <!-- TODO: keep this in step with LICENSE -->
+    <Description>
+      A dependency-free WHATWG HTML parser for .NET: spec-compliant tokenizer and tree construction,
+      encoding sniffing, HTML serialization and CSS selector queries. Passes the html5lib tokenizer
+      and encoding suites and the web-platform-tests tree-construction suite.
+    </Description>
+    <PackageTags>html;parser;html5;whatwg;dom;css-selectors;scraping;tokenizer</PackageTags>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <!-- TODO: your repository, which is also where SourceLink points debuggers. -->
+    <RepositoryUrl>https://github.com/your-name/html-parser</RepositoryUrl>
+    <PackageProjectUrl>https://github.com/your-name/html-parser</PackageProjectUrl>
+    <RepositoryType>git</RepositoryType>
+  </PropertyGroup>
+
+  <PropertyGroup Label="Reproducible builds and debugging">
+    <!-- The .NET 8 SDK ships SourceLink, so no PackageReference is needed. On an older SDK, add
+         Microsoft.SourceLink.GitHub instead. -->
+    <PublishRepositoryUrl>true</PublishRepositoryUrl>
+    <EmbedUntrackedSources>true</EmbedUntrackedSources>
+    <IncludeSymbols>true</IncludeSymbols>
+    <SymbolPackageFormat>snupkg</SymbolPackageFormat>
+    <DebugType>portable</DebugType>
+    <Deterministic>true</Deterministic>
+    <!-- CI sets ContinuousIntegrationBuild=true, which makes paths in the symbols machine-independent. -->
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- The named character reference table, from https://html.spec.whatwg.org/entities.json -->
+    <EmbeddedResource Include="entities.json" LogicalName="entities.json" />
+    <None Include="../README.md" Pack="true" PackagePath="/" />
+  </ItemGroup>
+
+  <Target Name="CheckEntitiesFile" BeforeTargets="BeforeBuild" Condition="!Exists('entities.json')">
+    <Error Text="HtmlParser/entities.json is missing. Download it from https://html.spec.whatwg.org/entities.json" />
+  </Target>
+
+</Project>
