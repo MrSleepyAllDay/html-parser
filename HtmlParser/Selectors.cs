@@ -18,8 +18,32 @@ sealed record ClassSel(string Name) : Simple;
 sealed record AttrSel(string Name, string? Ns, bool AnyNs, string Op, string Value, char Flag) : Simple;
 sealed record PseudoSel(string Name, List<Complex>? Args, int A, int B, List<Complex>? Of) : Simple;
 
+/// <summary>
+/// The implicit :scope a relative selector (the argument of :has) is anchored at. It matches like
+/// :scope but, unlike a written :scope, adds nothing to specificity.
+/// </summary>
+sealed record AnchorSel : Simple;
+
 sealed record Compound(List<Simple> Parts);
 sealed record Complex(List<(Comb Comb, Compound C)> Steps);                 // Steps[0].Comb is unused
+
+/// <summary>
+/// Selector specificity (Selectors 4, "Calculating a selector's specificity"): A counts ID selectors;
+/// B counts class selectors, attribute selectors and pseudo-classes; C counts type selectors.
+/// </summary>
+public readonly record struct Specificity(int A, int B, int C) : IComparable<Specificity>
+{
+    public int CompareTo(Specificity other) =>
+        A != other.A ? A.CompareTo(other.A) : B != other.B ? B.CompareTo(other.B) : C.CompareTo(other.C);
+
+    public static Specificity operator +(Specificity x, Specificity y) => new(x.A + y.A, x.B + y.B, x.C + y.C);
+    public static bool operator <(Specificity x, Specificity y) => x.CompareTo(y) < 0;
+    public static bool operator >(Specificity x, Specificity y) => x.CompareTo(y) > 0;
+    public static bool operator <=(Specificity x, Specificity y) => x.CompareTo(y) <= 0;
+    public static bool operator >=(Specificity x, Specificity y) => x.CompareTo(y) >= 0;
+
+    public override string ToString() => $"({A},{B},{C})";
+}
 
 /// <summary>A parsed selector list, ready to match against elements.</summary>
 public sealed class CompiledSelector
@@ -29,8 +53,27 @@ public sealed class CompiledSelector
 
     public override string ToString() => $"CompiledSelector({Alternatives.Count} alternative(s))";
 
+    /// <summary>The specificity of each selector in the list, in source order.</summary>
+    public IReadOnlyList<Specificity> Specificities => Alternatives.ConvertAll(Selectors.SpecificityOf);
+
     public bool Matches(Element e, Element? scope = null) =>
         Alternatives.Exists(cx => Selectors.MatchComplex(e, cx, cx.Steps.Count - 1, scope));
+
+    /// <summary>
+    /// The specificity a cascade would use for <paramref name="e"/>: the highest among the selectors in
+    /// the list that match it, or null when none does.
+    /// </summary>
+    public Specificity? MatchSpecificity(Element e, Element? scope = null)
+    {
+        Specificity? best = null;
+        foreach (var cx in Alternatives)
+        {
+            if (!Selectors.MatchComplex(e, cx, cx.Steps.Count - 1, scope)) continue;
+            var s = Selectors.SpecificityOf(cx);
+            if (best is null || s > best.Value) best = s;
+        }
+        return best;
+    }
 }
 
 public static partial class Selectors
@@ -52,6 +95,45 @@ public static partial class Selectors
     };
 
     public static CompiledSelector Compile(string selector) => new(ParseSelectorList(selector, relative: false));
+
+    // ---- specificity ----------------------------------------------------------------------------------
+
+    internal static Specificity SpecificityOf(Complex cx)
+    {
+        var total = default(Specificity);
+        foreach (var (_, compound) in cx.Steps)
+            foreach (var part in compound.Parts)
+                total += SpecificityOf(part);
+        return total;
+    }
+
+    static Specificity SpecificityOf(Simple s) => s switch
+    {
+        IdSel => new(1, 0, 0),
+        ClassSel or AttrSel => new(0, 1, 0),
+        TypeSel t => t.Name is null ? default : new(0, 0, 1),         // the universal selector counts for nothing
+        AnchorSel => default,
+        // spec: :where() and its argument contribute nothing.
+        PseudoSel { Name: "where" } => default,
+        // spec: :is(), :not() and :has() take the specificity of the most specific complex selector in
+        // their argument. The legacy aliases :matches() and :any() parse as :is(), so they do too.
+        PseudoSel { Name: "is" or "not" or "has" or "matches" or "any", Args: { } args } => Max(args),
+        // spec: :nth-child(An+B of S) is a pseudo-class plus the most specific complex selector in S.
+        PseudoSel { Of: { } of } => new Specificity(0, 1, 0) + Max(of),
+        PseudoSel => new(0, 1, 0),
+        _ => default,
+    };
+
+    static Specificity Max(List<Complex> list)
+    {
+        var best = default(Specificity);
+        foreach (var cx in list)
+        {
+            var s = SpecificityOf(cx);
+            if (s > best) best = s;
+        }
+        return best;
+    }
 
     // ---- matching -----------------------------------------------------------------------------------
 
@@ -90,6 +172,7 @@ public static partial class Selectors
         ClassSel cl => (e["class"] ?? "").Split(WhitespaceChars, StringSplitOptions.RemoveEmptyEntries).Contains(cl.Name, StringComparer.Ordinal),
         AttrSel a => MatchAttr(e, a),
         PseudoSel ps => MatchPseudo(e, ps, scope),
+        AnchorSel => e == scope,
         _ => false,
     };
 

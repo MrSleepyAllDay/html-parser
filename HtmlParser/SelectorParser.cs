@@ -54,7 +54,7 @@ public static partial class Selectors
             {
                 // A relative selector (the argument of :has) is anchored at :scope.
                 var lead = TryCombinator() ?? Comb.Descendant;
-                steps.Add((Comb.Descendant, new Compound(new List<Simple> { new PseudoSel("scope", null, 0, 0, null) })));
+                steps.Add((Comb.Descendant, new Compound(new List<Simple> { new AnchorSel() })));
                 steps.Add((lead, ParseCompound()));
             }
             else steps.Add((Comb.Descendant, ParseCompound()));

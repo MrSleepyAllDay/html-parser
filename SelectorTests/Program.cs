@@ -170,6 +170,40 @@ Check(".c\\:d", "a.b", odd);
 Check("[id='e f']", "e f", odd);
 Check("#\\65 \\ f", "e f", odd);                            // hex escape plus an escaped space
 
+// specificity: the examples from Selectors 4, plus the functional pseudo-classes
+void CheckSpecificity(string selector, string expected)
+{
+    var actual = string.Join(" ", Selectors.Compile(selector).Specificities);
+    if (actual == expected) return;
+    failures++;
+    Console.WriteLine($"FAIL  specificity of {selector}\n        expected: {expected}\n        actual:   {actual}");
+}
+
+CheckSpecificity("*", "(0,0,0)");
+CheckSpecificity("LI", "(0,0,1)");
+CheckSpecificity("UL LI", "(0,0,2)");
+CheckSpecificity("UL OL+LI", "(0,0,3)");
+CheckSpecificity("H1 + *[REL=up]", "(0,1,1)");
+CheckSpecificity("UL OL LI.red", "(0,1,3)");
+CheckSpecificity("LI.red.level", "(0,2,1)");
+CheckSpecificity("#x34y", "(1,0,0)");
+CheckSpecificity("#s12:not(FOO)", "(1,0,1)");
+CheckSpecificity(".foo :is(.bar, #baz)", "(1,1,0)");
+CheckSpecificity(":where(#a, .b) p", "(0,0,1)");
+CheckSpecificity("li:nth-child(2n of #a, .b)", "(1,1,1)");
+CheckSpecificity("li:nth-child(2n)", "(0,1,1)");
+CheckSpecificity("div:has(> #a)", "(1,0,1)");                // the implicit :scope of :has counts for nothing
+CheckSpecificity(":scope > p", "(0,1,1)");                   // a written :scope does count
+CheckSpecificity("svg|*, *|rect", "(0,0,0) (0,0,1)");
+
+var p1 = doc.GetElementById("p1")!;
+var p2 = doc.GetElementById("p2")!;
+var listSel = Selectors.Compile("p, #p2, div p");
+if (listSel.MatchSpecificity(p2)?.ToString() != "(1,0,0)") { failures++; Console.WriteLine("FAIL  MatchSpecificity(p2)"); }
+if (listSel.MatchSpecificity(p1)?.ToString() != "(0,0,2)") { failures++; Console.WriteLine("FAIL  MatchSpecificity(p1)"); }
+if (Selectors.Compile("span").MatchSpecificity(p1) is not null) { failures++; Console.WriteLine("FAIL  MatchSpecificity with no match"); }
+if (!(new Specificity(0, 2, 0) > new Specificity(0, 1, 9))) { failures++; Console.WriteLine("FAIL  Specificity ordering"); }
+
 // invalid selectors are reported, not silently ignored
 CheckThrows("p::before");
 CheckThrows("p >");
