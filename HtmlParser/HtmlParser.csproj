@@ -9,16 +9,17 @@
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
     <!-- Public members are documented where it helps; this stops the build failing over the rest. -->
     <NoWarn>$(NoWarn);CS1591</NoWarn>
+    <NuGetAuditLevel>moderate</NuGetAuditLevel>
   </PropertyGroup>
 
   <PropertyGroup Label="Package">
     <!-- TODO before publishing: package ids are global on nuget.org, so prefix this with your own
          name or organisation (for example Contoso.HtmlParser) and check that it is free. -->
-    <PackageId>$(AssemblyName)</PackageId>
+    <PackageId>HtmlParserEditor</PackageId>
     <Version>1.0.0</Version>
-    <Authors>Your Name</Authors>                      <!-- TODO -->
-    <Company>Your Name</Company>                      <!-- TODO -->
-    <Copyright>Copyright (c) 2026 Your Name</Copyright>  <!-- TODO: keep this in step with LICENSE -->
+    <Authors>Phan Truong</Authors>                      <!-- TODO -->
+    <Company>Phan Truong</Company>                      <!-- TODO -->
+    <Copyright>Copyright (c) 2026 Phan Truong</Copyright>  <!-- TODO: keep this in step with LICENSE -->
     <Description>
       A dependency-free WHATWG HTML parser for .NET: spec-compliant tokenizer and tree construction,
       encoding sniffing, HTML serialization and CSS selector queries. Passes the html5lib tokenizer
@@ -28,8 +29,8 @@
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <PackageReadmeFile>README.md</PackageReadmeFile>
     <!-- TODO: your repository, which is also where SourceLink points debuggers. -->
-    <RepositoryUrl>https://github.com/your-name/html-parser</RepositoryUrl>
-    <PackageProjectUrl>https://github.com/your-name/html-parser</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/MrSleepyAllDay/html-parser</RepositoryUrl>
+    <PackageProjectUrl>https://github.com/MrSleepyAllDay/html-parser</PackageProjectUrl>
     <RepositoryType>git</RepositoryType>
   </PropertyGroup>
 
@@ -42,6 +43,8 @@
     <SymbolPackageFormat>snupkg</SymbolPackageFormat>
     <DebugType>portable</DebugType>
     <Deterministic>true</Deterministic>
+    <GeneratePackageOnBuild>True</GeneratePackageOnBuild>
+    <Product>HtmlParserEditor</Product>
     <!-- CI sets ContinuousIntegrationBuild=true, which makes paths in the symbols machine-independent. -->
   </PropertyGroup>
 

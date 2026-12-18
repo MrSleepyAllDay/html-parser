@@ -7,4 +7,3 @@ artifacts/
 /html5lib-tests/
 /wpt/
 /.vs/HtmlParser
-/.github/workflows
