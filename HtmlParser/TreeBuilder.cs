@@ -29,7 +29,8 @@ public readonly record struct StreamParseInfo(string Encoding, bool EncodingChan
 
 /// <summary>
 /// Tree construction (spec 13.2.6). Drives <see cref="Tokenizer"/> and builds a <see cref="Document"/>.
-/// Scripting is not executed: a script element's contents are parsed as text and nothing runs.
+/// Scripts run only through an <see cref="IScriptHost"/> given in <see cref="ParseOptions.ScriptHost"/>; without
+/// one, a script element's contents are parsed as text and nothing runs.
 /// </summary>
 public sealed partial class Parser
 {
