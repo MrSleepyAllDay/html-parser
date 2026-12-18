@@ -138,8 +138,7 @@ public sealed partial class Parser
                     return;
                 case "script": ParseTextElement(t, State.ScriptData); return;
                 case "template":
-                    var tpl = InsertHtmlElement(t);
-                    tpl.Content = new DocumentFragment();
+                    InsertTemplate(t);
                     formatting.Add(null);
                     if (open.Exists(e => e.Is("body"))) framesetOk = false;
                     mode = Mode.InTemplate;

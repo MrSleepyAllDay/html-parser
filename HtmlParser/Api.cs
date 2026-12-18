@@ -28,11 +28,24 @@ public static partial class Dom
         e.Append(new Text(text));
     }
 
-    /// <summary>Replaces the element's children with the result of parsing <paramref name="html"/> inside it.</summary>
-    public static void SetInnerHtml(this Element e, string html)
+    /// <summary>
+    /// Replaces the element's children (a template's contents) with the result of parsing
+    /// <paramref name="html"/> inside it, as innerHTML does: &lt;template shadowrootmode&gt; stays a template.
+    /// </summary>
+    public static void SetInnerHtml(this Element e, string html) => ReplaceContent(e, html, ParseOptions.Default);
+
+    /// <summary>
+    /// As <see cref="SetInnerHtml"/>, but declarative shadow roots are allowed (spec: setHTMLUnsafe), so
+    /// &lt;template shadowrootmode="open"&gt; attaches a shadow root, possibly to <paramref name="e"/> itself.
+    /// </summary>
+    public static void SetHtmlUnsafe(this Element e, string html) =>
+        ReplaceContent(e, html, new ParseOptions { DeclarativeShadowRoots = true });
+
+    static void ReplaceContent(Element e, string html, ParseOptions options)
     {
-        foreach (var child in e.Children.ToList()) child.Remove();
-        foreach (var node in Parser.ParseFragment(html, e)) e.Append(node);
+        Node target = e.Content is { } content and not ShadowRoot ? content : e;
+        foreach (var child in target.Children.ToList()) child.Remove();
+        foreach (var node in Parser.ParseFragment(html, e, options, out _)) target.Append(node);
     }
 
     // ---- CSS selectors -------------------------------------------------------------------------

@@ -47,7 +47,40 @@ public sealed class Document : Node
     public string? DefaultLanguage { get; set; }
 }
 
-public sealed class DocumentFragment : Node { }
+public class DocumentFragment : Node { }
+
+/// <summary>
+/// A shadow root (DOM "shadow root"): the separate tree attached to a shadow host. It is not one of the
+/// host's children, so <see cref="NodeExtensions.Descendants"/>, selectors and XPath do not enter it; use
+/// <see cref="NodeExtensions.ShadowIncludingDescendants"/> or <see cref="Element.ShadowRoot"/>.
+/// </summary>
+public sealed class ShadowRoot : DocumentFragment
+{
+    internal ShadowRoot(Element host, string mode, bool clonable, bool serializable, bool delegatesFocus, string slotAssignment)
+    {
+        Host = host;
+        Mode = mode;
+        Clonable = clonable;
+        Serializable = serializable;
+        DelegatesFocus = delegatesFocus;
+        SlotAssignment = slotAssignment;
+    }
+
+    public Element Host { get; }
+
+    /// <summary>"open" or "closed".</summary>
+    public string Mode { get; }
+
+    public bool Clonable { get; }
+    public bool Serializable { get; }
+    public bool DelegatesFocus { get; }
+
+    /// <summary>"named" or "manual".</summary>
+    public string SlotAssignment { get; }
+
+    /// <summary>Whether a &lt;template shadowrootmode&gt; created it, rather than <see cref="Element.AttachShadow"/>.</summary>
+    public bool Declarative { get; internal set; }
+}
 
 /// <summary>An attribute. Prefix is null except for the few namespaced attributes in foreign content.</summary>
 public sealed record Attr(string Name, string Value, string? Prefix = null, string? Namespace = null)
@@ -69,6 +102,72 @@ public class Element : Node
     /// <summary>The parser's form element pointer is copied here for form-associated elements.</summary>
     public Element? Form { get; set; }
 
+    /// <summary>
+    /// The shadow root attached to this element, if any. Unlike the DOM's element.shadowRoot, a closed
+    /// shadow root is returned too: there is no script here for it to be hidden from.
+    /// </summary>
+    public ShadowRoot? ShadowRoot { get; private set; }
+
+    static readonly HashSet<string> ShadowHostNames = new(StringComparer.Ordinal)
+    {
+        "article", "aside", "blockquote", "body", "div", "footer", "h1", "h2", "h3", "h4", "h5", "h6",
+        "header", "main", "nav", "p", "section", "span",
+    };
+
+    /// <summary>Spec (DOM, "attach a shadow root"): whether this element may host a shadow root at all.</summary>
+    public bool CanHostShadowRoot =>
+        Namespace == Ns.Html && (ShadowHostNames.Contains(Name) || IsValidCustomElementName(Name));
+
+    /// <summary>
+    /// Spec (DOM, "attach a shadow root"). Throws <see cref="InvalidOperationException"/> (the DOM's
+    /// NotSupportedError) for an element that cannot host one, or that already has one, unless that one
+    /// is declarative and of the same mode, which is then emptied and reused.
+    /// </summary>
+    public ShadowRoot AttachShadow(string mode, bool clonable = false, bool serializable = false,
+                                   bool delegatesFocus = false, string slotAssignment = "named")
+    {
+        if (mode is not ("open" or "closed")) throw new ArgumentException("mode must be \"open\" or \"closed\"", nameof(mode));
+        if (slotAssignment is not ("named" or "manual"))
+            throw new ArgumentException("slotAssignment must be \"named\" or \"manual\"", nameof(slotAssignment));
+        if (!CanHostShadowRoot) throw new InvalidOperationException($"<{Name}> cannot host a shadow root");
+
+        if (ShadowRoot is { } existing)
+        {
+            if (!existing.Declarative || existing.Mode != mode)
+                throw new InvalidOperationException($"<{Name}> already hosts a shadow root");
+            foreach (var child in existing.Children.ToList()) child.Remove();
+            existing.Declarative = false;
+            return existing;
+        }
+
+        return ShadowRoot = new ShadowRoot(this, mode, clonable, serializable, delegatesFocus, slotAssignment);
+    }
+
+    static readonly HashSet<string> ReservedCustomElementNames = new(StringComparer.Ordinal)
+    {
+        "annotation-xml", "color-profile", "font-face", "font-face-src", "font-face-uri", "font-face-format",
+        "font-face-name", "missing-glyph",
+    };
+
+    /// <summary>Spec (HTML, "valid custom element name"): a lowercase name with a hyphen, not one SVG/MathML reserve.</summary>
+    public static bool IsValidCustomElementName(string name)
+    {
+        if (name.Length == 0 || name[0] is not (>= 'a' and <= 'z') || name.IndexOf('-') < 0) return false;
+        if (ReservedCustomElementNames.Contains(name)) return false;
+        foreach (var c in name)
+        {
+            // PCENChar: ASCII lowercase letters, digits, "-", ".", "_", and most of Unicode beyond ASCII.
+            var ok = c is '-' or '.' or '_' or (>= '0' and <= '9') or (>= 'a' and <= 'z') or '\u00B7'
+                     || c is (>= '\u00C0' and <= '\u00D6') or (>= '\u00D8' and <= '\u00F6') or (>= '\u00F8' and <= '\u037D')
+                     || c is (>= '\u037F' and <= '\u1FFF') or '\u200C' or '\u200D' or '\u203F' or '\u2040'
+                     || c is (>= '\u2070' and <= '\u218F') or (>= '\u2C00' and <= '\u2FEF') or (>= '\u3001' and <= '\uD7FF')
+                     || c is (>= '\uF900' and <= '\uFDCF') or (>= '\uFDF0' and <= '\uFFFD')
+                     || char.IsSurrogate(c);                 // U+10000 to U+EFFFF, as a pair
+            if (!ok) return false;
+        }
+        return true;
+    }
+
     public bool Is(string name) => Namespace == Ns.Html && Name == name;
     public bool IsOneOf(params string[] names) => Namespace == Ns.Html && Array.IndexOf(names, Name) >= 0;
     public string? this[string attr] => Attributes.Find(a => a.Prefix is null && a.Name == attr)?.Value;
@@ -78,6 +177,23 @@ public class Element : Node
 
 public static class NodeExtensions
 {
+    /// <summary>
+    /// Descendants, plus the contents of every shadow root found on the way, each right after its host
+    /// (DOM: "shadow-including descendant").
+    /// </summary>
+    public static IEnumerable<Node> ShadowIncludingDescendants(this Node n)
+    {
+        foreach (var child in n.Children)
+        {
+            yield return child;
+            if (child is Element { ShadowRoot: { } shadow })
+                foreach (var d in shadow.ShadowIncludingDescendants()) yield return d;
+            if (child is Element { Content: not null and not ShadowRoot } e)
+                foreach (var d in e.Content.ShadowIncludingDescendants()) yield return d;
+            foreach (var d in child.ShadowIncludingDescendants()) yield return d;
+        }
+    }
+
     public static IEnumerable<Node> Descendants(this Node n)
     {
         foreach (var child in n.Children)
@@ -108,6 +224,20 @@ public static class NodeExtensions
     {
         var copy = new Element(e.Name, e.Namespace) { Form = e.Form };
         foreach (var a in e.Attributes) copy.AddAttribute(a);
+        if (e.Content is { } content and not ShadowRoot)
+        {
+            // spec: cloning a template clones its contents too.
+            copy.Content = new DocumentFragment();
+            foreach (var child in content.Children) copy.Content.Append(child.DeepClone());
+        }
+
+        // spec (DOM, "clone a node"): a clonable shadow root is cloned with its host.
+        if (e.ShadowRoot is { Clonable: true } shadow)
+        {
+            var root = copy.AttachShadow(shadow.Mode, shadow.Clonable, shadow.Serializable, shadow.DelegatesFocus, shadow.SlotAssignment);
+            root.Declarative = shadow.Declarative;
+            foreach (var child in shadow.Children) root.Append(child.DeepClone());
+        }
         return copy;
     }
 }
@@ -160,6 +290,11 @@ public static class TestSerializer
                 sb.Append("| ").Append(indent).Append('<').Append(prefix).Append(e.Name).Append(">\n");
                 foreach (var a in e.Attributes.OrderBy(a => a.QualifiedName, StringComparer.Ordinal))
                     sb.Append("| ").Append(indent).Append("  ").Append(a.QualifiedName).Append("=\"").Append(a.Value).Append("\"\n");
+                if (e.ShadowRoot is { } shadow)
+                {
+                    sb.Append("| ").Append(indent).Append("  #shadow-root (").Append(shadow.Mode).Append(")\n");
+                    foreach (var c in shadow.Children) Write(c, depth + 2, sb);
+                }
                 if (e.Content is not null)
                 {
                     sb.Append("| ").Append(indent).Append("  content\n");

@@ -15,6 +15,13 @@ public sealed record ParseOptions
     /// runs nothing. Needs <see cref="Scripting"/>; never used for fragments, whose scripts do not run.
     /// </summary>
     public IScriptHost? ScriptHost { get; init; }
+
+    /// <summary>
+    /// The document's "allow declarative shadow roots": whether &lt;template shadowrootmode="open|closed"&gt;
+    /// attaches a <see cref="ShadowRoot"/> to its parent instead of staying a template. Off by default, as
+    /// for DOMParser and innerHTML; on, as for a page a browser loads, or parseHTMLUnsafe and setHTMLUnsafe.
+    /// </summary>
+    public bool DeclarativeShadowRoots { get; init; }
 }
 
 /// <summary>What <see cref="Parser.ParseStream(Stream, string?, ParseOptions?, out StreamParseInfo)"/> found out about the bytes.</summary>
@@ -108,6 +115,7 @@ public sealed partial class Parser
         tk = tokenizer;
         Scripting = options.Scripting;
         host = options.ScriptHost;
+        declarativeShadowRoots = options.DeclarativeShadowRoots;
     }
 
     // ---- entry points --------------------------------------------------------------------------
@@ -656,6 +664,49 @@ public sealed partial class Parser
     }
 
     void StopParsing() => stopped = true;
+
+    readonly bool declarativeShadowRoots;
+
+    /// <summary>
+    /// Spec 13.2.6.4.4 "in head", a start tag whose tag name is "template": inserting the element. With
+    /// declarative shadow roots allowed, shadowrootmode="open" or "closed" makes the template's contents a
+    /// shadow root attached to the adjusted current node, and the template itself only goes on the stack.
+    /// </summary>
+    void InsertTemplate(Token t)
+    {
+        string? Attr(string name) => t.Attrs?.Find(a => a.Name == name).Value;
+        var shadowMode = Attr("shadowrootmode")?.ToLowerInvariant();
+        var host = AdjustedCurrentNode;
+
+        if (!declarativeShadowRoots || shadowMode is not ("open" or "closed") || host == open[0])
+        {
+            InsertHtmlElement(t).Content = new DocumentFragment();
+            return;
+        }
+
+        // spec: "insert a foreign element for templateStartTag, with the HTML namespace and true" — the
+        // element is created and pushed, but not inserted.
+        var place = AppropriatePlace();
+        var template = CreateElementForToken(t, Ns.Html, place.Parent);
+        open.Add(template);
+
+        // spec: a host that already has a shadow root, or cannot have one ("attach a shadow root" throws),
+        // gets an ordinary template instead.
+        if (host.ShadowRoot is not null || !host.CanHostShadowRoot)
+        {
+            InsertIfPossible(place, template);
+            template.Content = new DocumentFragment();
+            return;
+        }
+
+        var shadow = host.AttachShadow(shadowMode,
+            clonable: Attr("shadowrootclonable") is not null,
+            serializable: Attr("shadowrootserializable") is not null,
+            delegatesFocus: Attr("shadowrootdelegatesfocus") is not null,
+            slotAssignment: string.Equals(Attr("shadowrootslotassignment"), "manual", StringComparison.OrdinalIgnoreCase) ? "manual" : "named");
+        shadow.Declarative = true;
+        template.Content = shadow;
+    }
 
     static bool IsWhitespace(string s) => s.All(c => c is '\t' or '\n' or '\f' or '\r' or ' ');
 }

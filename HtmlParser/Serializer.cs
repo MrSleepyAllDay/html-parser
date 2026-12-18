@@ -2,6 +2,21 @@ using System.Text;
 
 namespace HtmlParser;
 
+/// <summary>
+/// Which shadow roots to write out, as &lt;template shadowrootmode&gt; elements (spec: getHTML()'s options).
+/// By default none are, as with innerHTML.
+/// </summary>
+public sealed record SerializeOptions
+{
+    public static readonly SerializeOptions Default = new();
+
+    /// <summary>Write every shadow root whose <see cref="ShadowRoot.Serializable"/> is true.</summary>
+    public bool SerializableShadowRoots { get; init; }
+
+    /// <summary>Write these shadow roots, serializable or not.</summary>
+    public IReadOnlyCollection<ShadowRoot>? ShadowRoots { get; init; }
+}
+
 /// <summary>Serializing HTML fragments (spec 13.3): turns a parsed tree back into markup.</summary>
 public static class Html
 {
@@ -18,22 +33,53 @@ public static class Html
     };
 
     /// <summary>The markup of <paramref name="node"/>'s children (its inner HTML).</summary>
-    public static string Serialize(Node node)
+    public static string Serialize(Node node) => Serialize(node, SerializeOptions.Default);
+
+    /// <summary>
+    /// The markup of <paramref name="node"/>'s children, writing the shadow roots that
+    /// <paramref name="options"/> selects (spec: getHTML()).
+    /// </summary>
+    public static string Serialize(Node node, SerializeOptions options)
     {
         var sb = new StringBuilder();
-        foreach (var child in node.Children) Write(child, sb);
+        WriteChildren(node, sb, options);
         return sb.ToString();
     }
 
     /// <summary>The markup of <paramref name="node"/> itself, children included (its outer HTML).</summary>
-    public static string SerializeOuter(Node node)
+    public static string SerializeOuter(Node node) => SerializeOuter(node, SerializeOptions.Default);
+
+    public static string SerializeOuter(Node node, SerializeOptions options)
     {
         var sb = new StringBuilder();
-        Write(node, sb);
+        Write(node, sb, options);
         return sb.ToString();
     }
 
-    static void Write(Node node, StringBuilder sb)
+    /// <summary>
+    /// Spec 13.3: a shadow root that qualifies comes first, as a declarative template; then the children,
+    /// which for a template element are its template contents.
+    /// </summary>
+    static void WriteChildren(Node node, StringBuilder sb, SerializeOptions options)
+    {
+        if (node is Element { ShadowRoot: { } shadow }
+            && ((options.SerializableShadowRoots && shadow.Serializable) || options.ShadowRoots?.Contains(shadow) == true))
+        {
+            sb.Append("<template shadowrootmode=\"").Append(shadow.Mode).Append('"');
+            if (shadow.DelegatesFocus) sb.Append(" shadowrootdelegatesfocus=\"\"");
+            if (shadow.Serializable) sb.Append(" shadowrootserializable=\"\"");
+            if (shadow.Clonable) sb.Append(" shadowrootclonable=\"\"");
+            if (shadow.SlotAssignment == "manual") sb.Append(" shadowrootslotassignment=\"manual\"");
+            sb.Append('>');
+            WriteChildren(shadow, sb, options);
+            sb.Append("</template>");
+        }
+
+        var children = node is Element { Content: { } content } ? content.Children : node.Children;
+        foreach (var child in children) Write(child, sb, options);
+    }
+
+    static void Write(Node node, StringBuilder sb, SerializeOptions options)
     {
         switch (node)
         {
@@ -48,7 +94,7 @@ public static class Html
                     if (e.Children.FirstOrDefault() is Text { } first && first.Data.Length > 0 && first.Data[0] == '\n')
                         sb.Append('\n');   // a leading newline would be dropped when re-parsed
 
-                foreach (var child in e.Children) Write(child, sb);
+                WriteChildren(e, sb, options);
                 sb.Append("</").Append(TagName(e)).Append('>');
                 return;
 
@@ -72,7 +118,7 @@ public static class Html
                 return;
 
             default:
-                foreach (var child in node.Children) Write(child, sb);
+                WriteChildren(node, sb, options);
                 return;
         }
     }

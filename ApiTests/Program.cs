@@ -194,6 +194,83 @@ string BodyText(Document d) => d.GetElementsByTagName("body").First().TextConten
     Check("write while streaming", Html.Serialize(streamed.GetElementsByTagName("body").First()), "a<script>w-i</script><i>bc</i>");
 }
 
+// ---- template contents and declarative shadow DOM ------------------------------------------------
+
+{
+    // Serializing a template writes its contents (they are not its children).
+    var tplDoc = Parser.Parse("<template><p>x</p></template>");
+    Check("template contents serialized", Html.Serialize(tplDoc), "<html><head><template><p>x</p></template></head><body></body></html>");
+    var tplEl = tplDoc.GetElementsByTagName("template").First();
+    tplEl.SetInnerHtml("<i>y</i>");
+    Check("SetInnerHtml on a template sets its contents", tplEl.Children.Count + ":" + Html.Serialize(tplEl), "0:<i>y</i>");
+    Check("cloning a template clones its contents", Html.SerializeOuter(tplEl.DeepClone()), "<template><i>y</i></template>");
+
+    const string markup = """
+        <div id="host"><template shadowrootmode="open" shadowrootserializable shadowrootclonable><p id="in">shadow</p></template><span>light</span></div>
+        <div id="closed"><template shadowrootmode="CLOSED" shadowrootdelegatesfocus><b>c</b></template></div>
+        <div id="twice"><template shadowrootmode="open">1</template><template shadowrootmode="open">2</template></div>
+        <a id="cannot"><template shadowrootmode="open">x</template></a>
+        <my-el id="custom"><template shadowrootmode="open" shadowrootslotassignment="manual">ce</template></my-el>
+        <template id="plain" shadowrootmode="bogus">t</template>
+        """;
+
+    var off = Parser.Parse(markup);
+    Check("off by default: stays a template", off.GetElementById("host")!.ShadowRoot is null
+        && off.GetElementById("host")!.Children[0] is Element { Name: "template" }, true);
+
+    var on = Parser.Parse(markup, new ParseOptions { DeclarativeShadowRoots = true }, out _);
+    var host = on.GetElementById("host")!;
+    var shadow = host.ShadowRoot!;
+    Check("shadow root attached", shadow is { Mode: "open", Serializable: true, Clonable: true, DelegatesFocus: false, Declarative: true }, true);
+    Check("shadow root contents", Ids(shadow.Children), "in");
+    Check("the template is not in the tree", Ids(host.Children), "span");
+    Check("shadow contents are not descendants", on.QuerySelector("#in"), null);
+    Check("ShadowIncludingDescendants", on.ShadowIncludingDescendants().OfType<Element>().Any(e => e["id"] == "in"), true);
+    Check("closed, delegatesfocus", on.GetElementById("closed")!.ShadowRoot is { Mode: "closed", DelegatesFocus: true }, true);
+    var twice = on.GetElementById("twice")!;
+    Check("a second shadow root stays a template", $"{twice.ShadowRoot?.TextContent()}|{Ids(twice.Children)}", "1|template");
+    var cannot = on.GetElementById("cannot")!;
+    Check("<a> cannot host a shadow root", cannot.ShadowRoot is null && cannot.Children.Count == 1, true);
+    Check("a custom element can", on.GetElementById("custom")!.ShadowRoot?.SlotAssignment, "manual");
+    Check("an invalid mode is an ordinary template", on.GetElementById("plain")?.Content?.TextContent(), "t");
+    Check("test dump shows the shadow root", TestSerializer.Serialize(host.Parent!).Contains("#shadow-root (open)"), true);
+
+    // Serialization: shadow roots are written only when asked for.
+    Check("innerHTML leaves shadow roots out", Html.Serialize(host), "<span>light</span>");
+    var withShadow = Html.Serialize(host, new SerializeOptions { SerializableShadowRoots = true });
+    Check("getHTML({serializableShadowRoots})", withShadow,
+          "<template shadowrootmode=\"open\" shadowrootserializable=\"\" shadowrootclonable=\"\"><p id=\"in\">shadow</p></template><span>light</span>");
+    var closedHost = on.GetElementById("closed")!;
+    Check("a non-serializable root needs ShadowRoots",
+          Html.Serialize(closedHost, new SerializeOptions { SerializableShadowRoots = true }) + "|" +
+          Html.Serialize(closedHost, new SerializeOptions { ShadowRoots = new[] { closedHost.ShadowRoot! } }),
+          "|<template shadowrootmode=\"closed\" shadowrootdelegatesfocus=\"\"><b>c</b></template>");
+
+    // (Not the whole body: #twice's leftover template would become a shadow root when parsed again.)
+    var all = new SerializeOptions { SerializableShadowRoots = true };
+    var outer = Html.SerializeOuter(host, all);
+    var reparsed = Parser.Parse(outer, new ParseOptions { DeclarativeShadowRoots = true }, out _);
+    Check("round trip through serialization", Html.SerializeOuter(reparsed.GetElementById("host")!, all), outer);
+
+    // Cloning copies a clonable shadow root, and only that.
+    var clone = (Element)host.DeepClone();
+    Check("clonable shadow root cloned", clone.ShadowRoot is { Mode: "open" } r && r != shadow && Ids(r.Children) == "in", true);
+    Check("non-clonable shadow root not cloned", ((Element)closedHost.DeepClone()).ShadowRoot, null);
+
+    // setHTMLUnsafe allows declarative shadow roots, on the element itself too; innerHTML does not.
+    var div = new Element("div");
+    div.SetHtmlUnsafe("<template shadowrootmode=open><b>s</b></template>light");
+    Check("SetHtmlUnsafe", $"{(div.ShadowRoot is null ? "-" : Ids(div.ShadowRoot.Children))}|{Ids(div.Children)}", "b|\"light\"");
+    var div2 = new Element("div");
+    div2.SetInnerHtml("<template shadowrootmode=open><b>s</b></template>");
+    Check("SetInnerHtml keeps the template", div2.ShadowRoot is null && Ids(div2.Children) == "template", true);
+
+    // AttachShadow follows the DOM's rules.
+    CheckThrows<InvalidOperationException>("attachShadow on <a>", () => new Element("a").AttachShadow("open"));
+    CheckThrows<InvalidOperationException>("attachShadow twice", () => { var d = new Element("div"); d.AttachShadow("open"); d.AttachShadow("open"); });
+    Check("attachShadow over a declarative root empties and reuses it", host.AttachShadow("open") == shadow && shadow.Children.Count == 0 && !shadow.Declarative, true);
+}
+
 Console.WriteLine(failures == 0 ? "api: all checks passed" : $"api: {failures} failed");
 return failures == 0 ? 0 : 1;
 
