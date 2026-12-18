@@ -1,0 +1,83 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  DOTNET_NOLOGO: true
+  DOTNET_SKIP_FIRST_TIME_EXPERIENCE: true
+  # Makes the paths embedded in symbols machine-independent, so builds are reproducible.
+  ContinuousIntegrationBuild: true
+
+jobs:
+  test:
+    name: Build and run the conformance suites
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Fetch the html5lib test suites
+        run: git clone --depth 1 https://github.com/html5lib/html5lib-tests.git
+
+      - name: Fetch the tree-construction tests from web-platform-tests
+        run: |
+          git clone --filter=blob:none --sparse --depth 1 https://github.com/web-platform-tests/wpt.git
+          git -C wpt sparse-checkout set html/syntax/parsing
+
+      - name: Build
+        run: dotnet build -c Release
+
+      - name: Tokenizer suite
+        run: dotnet run -c Release --no-build --project TokenizerTests -- html5lib-tests/tokenizer
+
+      - name: Tree-construction suite
+        run: dotnet run -c Release --no-build --project TreeTests -- wpt/html/syntax/parsing/resources
+
+      - name: Selector tests
+        run: dotnet run -c Release --no-build --project SelectorTests
+
+      - name: Encoding suite
+        run: dotnet run -c Release --no-build --project EncodingTests -- html5lib-tests/encoding
+
+      - name: Round-trip smoke test
+        run: dotnet run -c Release --no-build --project Smoke
+
+      - name: Pack
+        run: dotnet pack -c Release --no-build HtmlParser/HtmlParser.csproj -o artifacts
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nupkg
+          path: artifacts/*
+
+  entities:
+    name: Check entities.json against the spec
+    runs-on: ubuntu-latest
+    # The spec's table changes very rarely; a difference is worth knowing about, not worth failing over.
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compare with html.spec.whatwg.org
+        run: |
+          curl -sSfL https://html.spec.whatwg.org/entities.json -o /tmp/entities.json
+          python3 - <<'PY'
+          import json
+          mine = {k: v["characters"] for k, v in json.load(open("HtmlParser/entities.json")).items()}
+          spec = {k: v["characters"] for k, v in json.load(open("/tmp/entities.json")).items()}
+          if mine != spec:
+              missing = sorted(set(spec) - set(mine))[:10]
+              extra = sorted(set(mine) - set(spec))[:10]
+              changed = sorted(k for k in set(mine) & set(spec) if mine[k] != spec[k])[:10]
+              print(f"::warning::entities.json differs from the spec: {len(spec)} entries published, "
+                    f"{len(mine)} here. missing={missing} extra={extra} changed={changed}")
+              raise SystemExit(1)
+          print(f"entities.json matches the published table ({len(spec)} entries)")
+          PY
