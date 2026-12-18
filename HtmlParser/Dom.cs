@@ -99,6 +99,13 @@ public class Element : Node
     /// <summary>Non-null for a template element: the separate tree its children go into.</summary>
     public DocumentFragment? Content { get; set; }
 
+    // A template element's state while it patches content into place (spec 4.12.3: its insertion target,
+    // insertion start marker, insertion end marker and template content namespace).
+    internal Node? InsertionTarget { get; set; }
+    internal ProcessingInstruction? InsertionStart { get; set; }
+    internal ProcessingInstruction? InsertionEnd { get; set; }
+    internal string TemplateContentNamespace { get; set; } = Ns.Html;
+
     /// <summary>The parser's form element pointer is copied here for form-associated elements.</summary>
     public Element? Form { get; set; }
 
@@ -259,6 +266,80 @@ public sealed class ProcessingInstruction : Node
     public ProcessingInstruction(string target, string data) { Target = target; Data = data; }
     public string Target { get; }
     public string Data { get; }
+
+    Dictionary<string, string>? attributes;
+
+    /// <summary>
+    /// Spec (DOM): the processing instruction's attribute map, read from its data by the rules for parsing
+    /// pseudo-attributes (as in &lt;?xml-stylesheet href="a.css"?&gt;). Empty when the data does not follow them.
+    /// </summary>
+    public IReadOnlyDictionary<string, string> Attributes => attributes ??= ParsePseudoAttributes(Data) ?? new();
+
+    /// <summary>Spec (DOM): "get a processing instruction attribute" — the value, or null.</summary>
+    public string? GetAttribute(string name) => Attributes.TryGetValue(name, out var v) ? v : null;
+
+    /// <summary>
+    /// The pseudo-attribute grammar of "Associating Style Sheets with XML documents": whitespace-separated
+    /// Name = "value" or Name = 'value' pairs, values holding character references and the five predefined
+    /// entity references but no '&lt;' or bare '&amp;'. Null when the data does not match.
+    /// </summary>
+    static Dictionary<string, string>? ParsePseudoAttributes(string s)
+    {
+        var map = new Dictionary<string, string>(StringComparer.Ordinal);
+        var i = 0;
+        static bool IsSpace(char c) => c is ' ' or '\t' or '\n' or '\r';
+        static bool IsNameStart(char c) => char.IsLetter(c) || c is '_' or ':' || c > 0x7F;
+        static bool IsNameChar(char c) => IsNameStart(c) || char.IsDigit(c) || c is '.' or '-';
+
+        while (true)
+        {
+            var spaced = i == 0;
+            while (i < s.Length && IsSpace(s[i])) { i++; spaced = true; }
+            if (i == s.Length) return map;
+            if (!spaced || !IsNameStart(s[i])) return null;       // pseudo-attributes are separated by whitespace
+
+            var start = i;
+            while (i < s.Length && IsNameChar(s[i])) i++;
+            var name = s.Substring(start, i - start);
+            while (i < s.Length && IsSpace(s[i])) i++;
+            if (i == s.Length || s[i] != '=') return null;
+            i++;
+            while (i < s.Length && IsSpace(s[i])) i++;
+            if (i == s.Length || s[i] is not ('"' or '\'')) return null;
+
+            var quote = s[i++];
+            var value = new StringBuilder();
+            while (true)
+            {
+                if (i == s.Length || s[i] == '<') return null;
+                var c = s[i];
+                if (c == quote) { i++; break; }
+                if (c != '&') { value.Append(c); i++; continue; }
+
+                var semi = s.IndexOf(';', i);
+                if (semi < 0) return null;
+                var reference = s.Substring(i + 1, semi - i - 1);
+                i = semi + 1;
+                switch (reference)
+                {
+                    case "amp": value.Append('&'); continue;
+                    case "lt": value.Append('<'); continue;
+                    case "gt": value.Append('>'); continue;
+                    case "quot": value.Append('"'); continue;
+                    case "apos": value.Append('\''); continue;
+                }
+                var hex = reference.StartsWith("#x", StringComparison.Ordinal);
+                if (!reference.StartsWith("#", StringComparison.Ordinal)
+                    || !int.TryParse(reference.Substring(hex ? 2 : 1), hex ? System.Globalization.NumberStyles.AllowHexSpecifier
+                                                                          : System.Globalization.NumberStyles.None,
+                                     System.Globalization.CultureInfo.InvariantCulture, out var code)
+                    || code is 0 or > 0x10FFFF || code is >= 0xD800 and <= 0xDFFF)
+                    return null;
+                value.Append(char.ConvertFromUtf32(code));
+            }
+            map[name] = value.ToString();
+        }
+    }
 }
 
 public sealed class DocumentType : Node

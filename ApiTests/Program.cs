@@ -257,10 +257,13 @@ string BodyText(Document d) => d.GetElementsByTagName("body").First().TextConten
     Check("clonable shadow root cloned", clone.ShadowRoot is { Mode: "open" } r && r != shadow && Ids(r.Children) == "in", true);
     Check("non-clonable shadow root not cloned", ((Element)closedHost.DeepClone()).ShadowRoot, null);
 
-    // setHTMLUnsafe allows declarative shadow roots, on the element itself too; innerHTML does not.
+    // setHTMLUnsafe allows declarative shadow roots; innerHTML does not. A top-level template never attaches
+    // one to the element itself (spec: the host is the current node, not the adjusted current node).
     var div = new Element("div");
-    div.SetHtmlUnsafe("<template shadowrootmode=open><b>s</b></template>light");
-    Check("SetHtmlUnsafe", $"{(div.ShadowRoot is null ? "-" : Ids(div.ShadowRoot.Children))}|{Ids(div.Children)}", "b|\"light\"");
+    div.SetHtmlUnsafe("<template shadowrootmode=open><b>s</b></template><span><template shadowrootmode=open><i>t</i></template></span>");
+    var span = div.Children.OfType<Element>().First(e => e.Name == "span");
+    Check("SetHtmlUnsafe", $"{(div.ShadowRoot is null ? "-" : "attached")}|{Ids(div.Children)}|{(span.ShadowRoot is null ? "-" : Ids(span.ShadowRoot.Children))}",
+          "-|template,span|i");
     var div2 = new Element("div");
     div2.SetInnerHtml("<template shadowrootmode=open><b>s</b></template>");
     Check("SetInnerHtml keeps the template", div2.ShadowRoot is null && Ids(div2.Children) == "template", true);
@@ -269,6 +272,46 @@ string BodyText(Document d) => d.GetElementsByTagName("body").First().TextConten
     CheckThrows<InvalidOperationException>("attachShadow on <a>", () => new Element("a").AttachShadow("open"));
     CheckThrows<InvalidOperationException>("attachShadow twice", () => { var d = new Element("div"); d.AttachShadow("open"); d.AttachShadow("open"); });
     Check("attachShadow over a declarative root empties and reuses it", host.AttachShadow("open") == shadow && shadow.Children.Count == 0 && !shadow.Declarative, true);
+}
+
+// ---- <template for>: patching content into place -------------------------------------------------
+
+{
+    string Body(string html) => Html.Serialize(Parser.Parse("<body>" + html).GetElementsByTagName("body").First());
+
+    Check("<?marker>: inserted at the marker, which then goes",
+          Body("<ul><li>a</li><?marker name=\"m\"><li>z</li></ul><template for=\"m\"><li>new</li></template>"),
+          "<ul><li>a</li><li>new</li><li>z</li></ul>");
+    Check("<?start>…<?end>: the range is replaced",
+          Body("<div><?start name=\"r\">Loading…<?end></div><p>after</p><template for=\"r\"><b>done</b></template>"),
+          "<div><b>done</b></div><p>after</p>");
+    Check("no <?end>: replaced to the end of the parent",
+          Body("<div>keep<?start name='x'>old<b>older</b></div><template for=x>new</template>"), "<div>keepnew</div>");
+    Check("start/end pairs nest",
+          Body("<div><?start name='a'>1<?start name='b'>2<?end>3<?end>4</div><template for=a>X</template>"), "<div>X4</div>");
+    Check("the first match in tree order wins",
+          Body("<p><?marker name='d'></p><p><?marker name='d'></p><template for=d>1</template>"), "<p>1</p><p><?marker name='d'></p>");
+    Check("no match: an ordinary template", Body("<template for=\"nope\">x</template>"), "<template for=\"nope\">x</template>");
+    Check("empty for: an ordinary template", Body("<?marker name=\"\"><template for=\"\">x</template>"),
+          "<?marker name=\"\"><template for=\"\">x</template>");
+    Check("a marker whose data is not pseudo-attributes never matches",
+          Body("<?marker name=m><template for=m>x</template>"), "<?marker name=m><template for=\"m\">x</template>");
+
+    var headDoc = Parser.Parse("<head><?marker name='h'></head><body><template for=h><meta name=x></template><p>b</p>");
+    Check("a template in body patches the head",
+          Html.Serialize(headDoc.GetElementsByTagName("head").First()) + "|" + Html.Serialize(headDoc.GetElementsByTagName("body").First()),
+          "<meta name=\"x\">|<p>b</p>");
+
+    var svgDoc = Parser.Parse("<body><svg><?marker name='s'></svg><template for=s><circle r=1></circle></template>");
+    Check("content patched into SVG is SVG", svgDoc.Descendants().OfType<Element>().FirstOrDefault(e => e.Name == "circle")?.Namespace, Ns.Svg);
+
+    var fragment = Parser.ParseFragment("<?marker name='f'>b<template for=f>a</template>", new Element("div"));
+    Check("in a fragment", Ids(fragment), "\"a\",\"b\"");
+
+    var pi = new ProcessingInstruction("marker", "name=\"a&amp;b&#x21;\"  other='1'");
+    Check("PI attributes", $"{pi.GetAttribute("name")}|{pi.GetAttribute("other")}|{pi.GetAttribute("none")}", "a&b!|1|");
+    Check("PI attributes need whitespace between them", new ProcessingInstruction("t", "a=\"1\"b=\"2\"").Attributes.Count, 0);
+    Check("PI attributes reject '<'", new ProcessingInstruction("t", "a=\"<\"").Attributes.Count, 0);
 }
 
 Console.WriteLine(failures == 0 ? "api: all checks passed" : $"api: {failures} failed");

@@ -119,7 +119,7 @@ public sealed partial class Parser
         if (stopped) return;
 
         // The tokenizer has not read past this token yet, so CDATA support can still be set for it.
-        tk.AllowCdata = open.Count > 0 && AdjustedCurrentNode.Namespace != Ns.Html;
+        tk.AllowCdata = open.Count > 0 && ParserNamespace(AdjustedCurrentNode) != Ns.Html;
     }
 
     // ---- script end tags (13.2.6.4.8 "text", 13.2.6.5 foreign content) -------------------------------

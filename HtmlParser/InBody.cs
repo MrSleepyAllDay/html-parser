@@ -615,7 +615,7 @@ public sealed partial class Parser
                     HandleHtml(t);   // spec: reprocess "in HTML content", bypassing the dispatcher
                     return;
                 }
-                InsertAdjustedForeign(t, AdjustedCurrentNode.Namespace);
+                InsertAdjustedForeign(t, ParserNamespace(AdjustedCurrentNode));
                 return;
 
             case TokenKind.EndTag:

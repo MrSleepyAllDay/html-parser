@@ -36,7 +36,8 @@ public static partial class Dom
 
     /// <summary>
     /// As <see cref="SetInnerHtml"/>, but declarative shadow roots are allowed (spec: setHTMLUnsafe), so
-    /// &lt;template shadowrootmode="open"&gt; attaches a shadow root, possibly to <paramref name="e"/> itself.
+    /// &lt;template shadowrootmode="open"&gt; attaches a shadow root to its parent element. A top-level one never
+    /// attaches to <paramref name="e"/> itself: the shadow host is the current node, not the context element.
     /// </summary>
     public static void SetHtmlUnsafe(this Element e, string html) =>
         ReplaceContent(e, html, new ParseOptions { DeclarativeShadowRoots = true });

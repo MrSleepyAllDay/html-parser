@@ -324,7 +324,7 @@ public sealed partial class Parser
         var adjusted = open.Count == 0 ? null : AdjustedCurrentNode;
         var useHtmlRules =
             adjusted is null
-            || adjusted.Namespace == Ns.Html
+            || ParserNamespace(adjusted) == Ns.Html
             || (IsMathMlTextIntegrationPoint(adjusted) && t.Kind == TokenKind.StartTag && t.Data is not ("mglyph" or "malignmark"))
             || (IsMathMlTextIntegrationPoint(adjusted) && t.Kind == TokenKind.Character)
             || (adjusted.Namespace == Ns.MathML && adjusted.Name == "annotation-xml"
@@ -423,15 +423,19 @@ public sealed partial class Parser
         {
             var lastTemplate = open.FindLastIndex(e => e.Is("template"));
             var lastTable = open.FindLastIndex(e => e.Is("table"));
-            if (lastTemplate >= 0 && (lastTable < 0 || lastTemplate > lastTable))
-                return (open[lastTemplate].Content!, null);
-            if (lastTable < 0) return (open[0], null);           // fragment case
-            if (open[lastTable].Parent is not null) return (open[lastTable].Parent!, open[lastTable]);
-            parent = open[lastTable - 1];
+            if (lastTemplate >= 0 && (lastTable < 0 || lastTemplate > lastTable)) parent = open[lastTemplate];
+            else if (lastTable < 0) return (open[0], null);      // fragment case
+            else if (open[lastTable].Parent is not null) return (open[lastTable].Parent!, open[lastTable]);
+            else parent = open[lastTable - 1];
         }
 
-        if (parent is Element { Content: not null } tpl) return (tpl.Content, null);
-        return (parent, before);
+        if (parent is not Element { Content: not null } tpl) return (parent, before);
+
+        // spec: a template's children go into its contents, or, while it patches, to where it patches
+        // (before the end marker while that is still there).
+        if (tpl.InsertionTarget is not { } patchTarget) return (tpl.Content, null);
+        if (tpl.InsertionEnd is { } end && end.Parent == patchTarget) return (patchTarget, end);
+        return (patchTarget, null);
     }
 
     Element CreateElementForToken(Token t, string ns, Node intendedParent)
@@ -471,6 +475,9 @@ public sealed partial class Parser
     static void InsertIfPossible((Node Parent, Node? Before) place, Element e)
     {
         if (place.Parent is Document d && d.Children.Exists(c => c is Element)) return;
+        if (place.Before is not null && place.Before.Parent != place.Parent) return;
+        for (Node? n = place.Parent; n is not null; n = n.Parent is { } up ? up : (n as ShadowRoot)?.Host)
+            if (n == e) return;                                 // would make a cycle
         place.Parent.InsertBefore(e, place.Before);
     }
 
@@ -668,44 +675,151 @@ public sealed partial class Parser
     readonly bool declarativeShadowRoots;
 
     /// <summary>
-    /// Spec 13.2.6.4.4 "in head", a start tag whose tag name is "template": inserting the element. With
-    /// declarative shadow roots allowed, shadowrootmode="open" or "closed" makes the template's contents a
-    /// shadow root attached to the adjusted current node, and the template itself only goes on the stack.
+    /// Spec 13.2.6.4.4 "in head", a start tag whose tag name is "template": creating the element and deciding
+    /// what it becomes. With declarative shadow roots allowed, shadowrootmode="open" or "closed" makes its
+    /// contents a shadow root of the current node. Otherwise a for attribute naming a &lt;?marker&gt; or
+    /// &lt;?start&gt; processing instruction patches its contents into place there. Either way the template is
+    /// only pushed on the stack, never inserted; failing both, it is an ordinary template.
     /// </summary>
-    void InsertTemplate(Token t)
+    Element InsertTemplate(Token t)
     {
         string? Attr(string name) => t.Attrs?.Find(a => a.Name == name).Value;
-        var shadowMode = Attr("shadowrootmode")?.ToLowerInvariant();
-        var host = AdjustedCurrentNode;
 
-        if (!declarativeShadowRoots || shadowMode is not ("open" or "closed") || host == open[0])
-        {
-            InsertHtmlElement(t).Content = new DocumentFragment();
-            return;
-        }
-
-        // spec: "insert a foreign element for templateStartTag, with the HTML namespace and true" — the
-        // element is created and pushed, but not inserted.
+        // spec: the current node, not the adjusted current node, "so that in the fragment case a top-level
+        // template element never attaches a shadow root to the parser's fragment context element".
+        var host = CurrentNode;
+        var hostIsRoot = host == open[0];
         var place = AppropriatePlace();
         var template = CreateElementForToken(t, Ns.Html, place.Parent);
         open.Add(template);
 
-        // spec: a host that already has a shadow root, or cannot have one ("attach a shadow root" throws),
-        // gets an ordinary template instead.
-        if (host.ShadowRoot is not null || !host.CanHostShadowRoot)
+        var shadowMode = Attr("shadowrootmode")?.ToLowerInvariant();
+        if (shadowMode is "open" or "closed")
         {
-            InsertIfPossible(place, template);
-            template.Content = new DocumentFragment();
-            return;
+            // A host that already has a shadow root, or cannot have one ("attach a shadow root" throws),
+            // gets an ordinary template instead.
+            if (!declarativeShadowRoots || hostIsRoot || host.ShadowRoot is not null || !host.CanHostShadowRoot)
+            {
+                template.Content = new DocumentFragment();
+                InsertIfPossible(place, template);
+                return template;
+            }
+
+            var shadow = host.AttachShadow(shadowMode,
+                clonable: Attr("shadowrootclonable") is not null,
+                serializable: Attr("shadowrootserializable") is not null,
+                delegatesFocus: Attr("shadowrootdelegatesfocus") is not null,
+                slotAssignment: string.Equals(Attr("shadowrootslotassignment"), "manual", StringComparison.OrdinalIgnoreCase) ? "manual" : "named");
+            shadow.Declarative = true;
+            template.Content = shadow;
+            return template;
         }
 
-        var shadow = host.AttachShadow(shadowMode,
-            clonable: Attr("shadowrootclonable") is not null,
-            serializable: Attr("shadowrootserializable") is not null,
-            delegatesFocus: Attr("shadowrootdelegatesfocus") is not null,
-            slotAssignment: string.Equals(Attr("shadowrootslotassignment"), "manual", StringComparison.OrdinalIgnoreCase) ? "manual" : "named");
-        shadow.Declarative = true;
-        template.Content = shadow;
+        template.Content = new DocumentFragment();
+        if (Attr("for") is null)
+        {
+            InsertIfPossible(place, template);
+            return template;
+        }
+
+        var (scope, referenceChild) = place;
+        if (referenceChild is not null && referenceChild.Parent != scope) return template;
+
+        // spec: "to support patching head with a template inside body, without allowing a fragment parser
+        // targeting body to patch head".
+        if (scope is Element { Parent: Element { Parent: Document } html } body && body.Is("body") && html.Is("html")
+            && html.Children.Find(c => c is Element { Namespace: Ns.Html, Name: "body" or "frameset" }) == body
+            && open.Contains(body))
+            scope = html;
+
+        if (!PrepareContentPatching(scope, template)) InsertIfPossible(place, template);
+        return template;
+    }
+
+    /// <summary>Spec (4.12.3): "prepare content patching" — finds the markers and clears the range between them.</summary>
+    bool PrepareContentPatching(Node scope, Element template)
+    {
+        // (Looking up a custom element definition for "template" with an is value always fails here: there
+        // are no custom element definitions.)
+        var markerName = template["for"]!;
+        if (markerName.Length == 0) return false;
+
+        var (start, end) = FindMarkers(scope, markerName);
+        if (start is null) return false;
+
+        Node? patchTarget = start.Parent;
+        // Our fragment parser collects the fragment under its own html element, standing in for the spec's
+        // host-less DocumentFragment: both mean the fragment context element here.
+        if ((patchTarget is DocumentFragment and not ShadowRoot) || (Fragment && patchTarget == open[0]))
+            patchTarget = context;
+        if (patchTarget is Element p && (IsMathMlTextIntegrationPoint(p) || (p.Namespace == Ns.MathML && p.Name == "annotation-xml")))
+            return false;
+
+        template.InsertionTarget = start.Parent;
+        template.InsertionStart = start;
+        template.InsertionEnd = end;
+        template.TemplateContentNamespace = ResolveParserContextNamespace(patchTarget);
+        if (start == end) return true;
+
+        var removed = new List<Node>();
+        for (var n = NextSibling(start); n is not null && n != end; n = NextSibling(n)) removed.Add(n);
+        foreach (var n in removed)
+            if (n.Parent is not null) n.Remove();
+        return true;
+    }
+
+    static Node? NextSibling(Node n)
+    {
+        var siblings = n.Parent?.Children;
+        if (siblings is null) return null;
+        var i = siblings.IndexOf(n);
+        return i + 1 < siblings.Count ? siblings[i + 1] : null;
+    }
+
+    /// <summary>
+    /// Spec (4.12.3): "find markers" — the first &lt;?marker name=…&gt;, or &lt;?start name=…&gt; with the
+    /// &lt;?end&gt; that closes it among its following siblings (start/end pairs nest), in tree order.
+    /// </summary>
+    static (ProcessingInstruction? Start, ProcessingInstruction? End) FindMarkers(Node scope, string name)
+    {
+        // DOM descendants: template contents and shadow trees are not part of them.
+        foreach (var child in scope.Children)
+        {
+            if (child is ProcessingInstruction pi && pi.GetAttribute("name") == name)
+            {
+                if (pi.Target == "marker") return (pi, pi);
+                if (pi.Target == "start")
+                {
+                    var nesting = 0;
+                    for (var sibling = NextSibling(pi); sibling is not null; sibling = NextSibling(sibling))
+                    {
+                        if (sibling is not ProcessingInstruction spi) continue;
+                        if (spi.Target == "start") nesting++;
+                        if (spi.Target == "end")
+                        {
+                            if (nesting == 0) return (pi, spi);
+                            nesting--;
+                        }
+                    }
+                    return (pi, null);          // no <?end>: the range runs to the end of the parent
+                }
+            }
+            if (FindMarkers(child, name) is { Start: not null } found) return found;
+        }
+        return (null, null);
+    }
+
+    /// <summary>Spec: "the parser namespace" of an element — for a template, the namespace of what it patches into.</summary>
+    static string ParserNamespace(Element e) => e.Is("template") ? e.TemplateContentNamespace : e.Namespace;
+
+    /// <summary>Spec: "resolve a parser context namespace".</summary>
+    static string ResolveParserContextNamespace(Node? node)
+    {
+        if (node is ShadowRoot shadow) node = shadow.Host;
+        if (node is not Element e) return Ns.Html;
+        if (e.Is("template")) return e.TemplateContentNamespace;
+        if (IsHtmlIntegrationPoint(e)) return Ns.Html;
+        return e.Namespace is Ns.Svg or Ns.MathML ? e.Namespace : Ns.Html;
     }
 
     static bool IsWhitespace(string s) => s.All(c => c is '\t' or '\n' or '\f' or '\r' or ' ');
