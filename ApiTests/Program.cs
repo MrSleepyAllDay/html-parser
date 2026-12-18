@@ -76,5 +76,121 @@ string Ids(IEnumerable<Node> nodes) =>
     Check("navigator UnderlyingObject", nav.UnderlyingObject, doc.GetElementById("p2"));
 }
 
+// ---- streaming ------------------------------------------------------------------------------------
+
+byte[] Latin1(string s) => s.Select(c => (byte)c).ToArray();
+string BodyText(Document d) => d.GetElementsByTagName("body").First().TextContent();
+
+{
+    // A CR LF pair split across two reads is still one newline.
+    var crlf = Parser.ParseStream(new ByteTrickle(Latin1("<pre>\na\r\nb\rc</pre>"), 1));
+    Check("CR LF across reads", BodyText(crlf), "a\nb\nc");
+
+    var fromReader = Parser.Parse(new StringReader("<title>t</title><p>x\r\ny"));
+    Check("Parse(TextReader)", BodyText(fromReader), "x\ny");
+
+    var padding = new string(' ', 1100);                       // pushes the <meta> past the 1024-byte prescan
+
+    // Non-seekable, non-ASCII before a late <meta>: the change cannot be made, and is reported.
+    var late = Latin1("<p>\u00E9" + padding + "<meta charset=utf-8><p>\u00C3\u00A9");
+    var d1 = Parser.ParseStream(new ByteTrickle(late, 7), null, null, out var i1);
+    Check("late meta, non-seekable, non-ASCII: encoding", i1.Encoding, "windows-1252");
+    Check("late meta, non-seekable, non-ASCII: ignored", i1.EncodingChangeIgnored, true);
+    Check("late meta, non-seekable, non-ASCII: text", BodyText(d1).Replace(" ", ""), "\u00E9\u00C3\u00A9");
+
+    // Non-seekable, ASCII so far: the decoder is switched in place.
+    var ascii = Latin1("<p>a" + padding + "<meta charset=utf-8><p>\u00C3\u00A9");
+    var d2 = Parser.ParseStream(new ByteTrickle(ascii, 7), null, null, out var i2);
+    Check("late meta, non-seekable, ASCII: encoding", i2.Encoding, "UTF-8");
+    Check("late meta, non-seekable, ASCII: not ignored", i2.EncodingChangeIgnored, false);
+    Check("late meta, non-seekable, ASCII: text", BodyText(d2).Replace(" ", ""), "a\u00E9");
+
+    // Seekable: parsed again from the start in the new encoding.
+    var d3 = Parser.ParseStream(new MemoryStream(late), null, null, out var i3);
+    Check("late meta, seekable: encoding", i3.Encoding, "UTF-8");
+    Check("late meta, seekable: text", BodyText(d3).Replace(" ", ""), "\uFFFD\u00E9");
+
+    // The replacement encoding yields one U+FFFD for the whole input, however it is read.
+    var d4 = Parser.ParseStream(new ByteTrickle(Latin1(new string('x', 5000)), 3), "iso-2022-kr", null, out var i4);
+    Check("replacement encoding, read in pieces", i4.Encoding + " " + BodyText(d4), "replacement \uFFFD");
+
+    var file = Path.GetTempFileName();
+    try
+    {
+        File.WriteAllBytes(file, new byte[] { 0xEF, 0xBB, 0xBF }.Concat(System.Text.Encoding.UTF8.GetBytes("<p>caf\u00E9")).ToArray());
+        Check("ParseFile with a BOM", BodyText(Parser.ParseFile(file)), "caf\u00E9");
+    }
+    finally { File.Delete(file); }
+
+    // A 64 MB document is never held in memory: whitespace in the "initial" insertion mode makes no
+    // nodes and no errors, so what the parse keeps is only the input window.
+    const long size = 64L << 20;
+    var big = new SpaceStream(size, "<p>end");
+    var errorsBefore = GC.GetTotalMemory(true);
+    var bigDoc = Parser.ParseStream(big);
+    var peakMb = (big.PeakMemory - errorsBefore) / (1024.0 * 1024.0);
+    Check("64 MB stream parsed", BodyText(bigDoc), "end");
+    if (peakMb > 32) { failures++; Console.WriteLine($"FAIL  64 MB stream: peak managed memory grew by {peakMb:F1} MB"); }
+}
+
 Console.WriteLine(failures == 0 ? "api: all checks passed" : $"api: {failures} failed");
 return failures == 0 ? 0 : 1;
+
+/// <summary>A non-seekable stream that hands out at most <c>step</c> bytes per read.</summary>
+sealed class ByteTrickle : Stream
+{
+    readonly byte[] data;
+    readonly int step;
+    int pos;
+    public ByteTrickle(byte[] data, int step) { this.data = data; this.step = step; }
+    public override int Read(byte[] buffer, int offset, int count)
+    {
+        var n = Math.Min(Math.Min(count, step), data.Length - pos);
+        Array.Copy(data, pos, buffer, offset, n);
+        pos += n;
+        return n;
+    }
+    public override bool CanRead => true;
+    public override bool CanSeek => false;
+    public override bool CanWrite => false;
+    public override long Length => throw new NotSupportedException();
+    public override long Position { get => pos; set => throw new NotSupportedException(); }
+    public override void Flush() { }
+    public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+    public override void SetLength(long value) => throw new NotSupportedException();
+    public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+}
+
+/// <summary>A non-seekable stream of <c>spaces</c> spaces and then a tail, sampling the heap as it is read.</summary>
+sealed class SpaceStream : Stream
+{
+    readonly long spaces;
+    readonly byte[] tail;
+    long pos, nextSample;
+    public long PeakMemory { get; private set; }
+    public SpaceStream(long spaces, string tail) { this.spaces = spaces; this.tail = System.Text.Encoding.ASCII.GetBytes(tail); }
+    public override int Read(byte[] buffer, int offset, int count)
+    {
+        if (pos >= nextSample)
+        {
+            PeakMemory = Math.Max(PeakMemory, GC.GetTotalMemory(true));
+            nextSample += 8L << 20;
+        }
+        var n = 0;
+        while (n < count && pos < spaces + tail.Length)
+        {
+            buffer[offset + n++] = pos < spaces ? (byte)' ' : tail[pos - spaces];
+            pos++;
+        }
+        return n;
+    }
+    public override bool CanRead => true;
+    public override bool CanSeek => false;
+    public override bool CanWrite => false;
+    public override long Length => throw new NotSupportedException();
+    public override long Position { get => pos; set => throw new NotSupportedException(); }
+    public override void Flush() { }
+    public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+    public override void SetLength(long value) => throw new NotSupportedException();
+    public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+}

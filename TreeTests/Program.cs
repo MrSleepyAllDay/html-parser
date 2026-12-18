@@ -6,6 +6,7 @@ using HtmlParser;
 var dir = args.Length > 0 ? args[0] : "resources";
 var only = args.Length > 1 ? args[1] : null;              // optional: one .dat file to run
 var show = int.TryParse(Environment.GetEnvironmentVariable("SHOW"), out var n) ? n : 10;
+var stream = Environment.GetEnvironmentVariable("STREAM") == "1";      // read documents in tiny pieces
 
 int pass = 0, fail = 0, errorDiffs = 0, errorDelta = 0;
 var failedFiles = new Dictionary<string, int>();
@@ -27,7 +28,9 @@ foreach (var file in Directory.GetFiles(dir, "*.dat").Order())
             {
                 if (test.Fragment is null)
                 {
-                    var doc = Parser.Parse(test.Data, scripting, out errors);
+                    var doc = stream
+                        ? Parser.Parse(new TrickleReader(test.Data), new ParseOptions { Scripting = scripting }, out errors)
+                        : Parser.Parse(test.Data, scripting, out errors);
                     actual = TestSerializer.Serialize(doc);
                 }
                 else
@@ -128,6 +131,21 @@ static IEnumerable<TestCase> ParseFile(string text)
         }
         test.Document = document.ToString();
         yield return test;
+    }
+}
+
+/// <summary>Hands out its text one to three characters per read, so every construct straddles reads (STREAM=1).</summary>
+sealed class TrickleReader : TextReader
+{
+    readonly string text;
+    int pos, turn;
+    public TrickleReader(string text) => this.text = text;
+    public override int Read(char[] buffer, int index, int count)
+    {
+        var n = Math.Min(Math.Min(count, 1 + turn++ % 3), text.Length - pos);
+        text.CopyTo(pos, buffer, index, n);
+        pos += n;
+        return n;
     }
 }
 

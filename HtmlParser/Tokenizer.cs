@@ -146,8 +146,8 @@ public sealed class Tokenizer
 
     // ---- state ---------------------------------------------------------------------------------
 
-    readonly string input;
-    int pos;
+    readonly InputStream input;
+    long pos;
     State state = State.Data, returnState;
     readonly Queue<Token> output = new();
     readonly StringBuilder temp = new();            // the spec's "temporary buffer"
@@ -165,8 +165,10 @@ public sealed class Tokenizer
     bool forceQuirks;
     int charRefCode;
 
-    public Tokenizer(string input) =>
-        this.input = input.Replace("\r\n", "\n").Replace('\r', '\n');   // spec: input stream preprocessing
+    public Tokenizer(string input) => this.input = new InputStream(InputStream.Normalize(input));
+
+    /// <summary>Reads the input as it goes, so only a small window of it is in memory at a time.</summary>
+    public Tokenizer(TextReader reader) => input = new InputStream(reader);
 
     public IEnumerable<Token> Run()
     {
@@ -195,22 +197,24 @@ public sealed class Tokenizer
 
     // ---- input / output helpers ----------------------------------------------------------------
 
-    int checkedUpTo;   // characters before this index were already checked, so reconsuming never re-reports
+    long checkedUpTo;   // characters before this position were already checked, so reconsuming never re-reports
 
     int Next()   // -1 = EOF
     {
-        var c = pos < input.Length ? input[pos] : -1;
+        // Nothing looks further back than one reconsumed character and the surrogate check's one before it.
+        input.Discard(pos - 2);
+        var c = input.CharAt(pos);
         if (c >= 0 && pos >= checkedUpTo) { CheckInputChar(pos); checkedUpTo = pos + 1; }
         pos++;
         return c;
     }
 
-    void CheckInputChar(int i)   // spec: "Preprocessing the input stream"
+    void CheckInputChar(long i)   // spec: "Preprocessing the input stream"
     {
-        int c = input[i];
-        if (char.IsHighSurrogate((char)c) && i + 1 < input.Length && char.IsLowSurrogate(input[i + 1]))
-            c = char.ConvertToUtf32((char)c, input[i + 1]);
-        else if (char.IsLowSurrogate((char)c) && i > 0 && char.IsHighSurrogate(input[i - 1]))
+        var c = input.CharAt(i);
+        if (char.IsHighSurrogate((char)c) && input.CharAt(i + 1) is var low and >= 0 && char.IsLowSurrogate((char)low))
+            c = char.ConvertToUtf32((char)c, (char)low);
+        else if (char.IsLowSurrogate((char)c) && i > 0 && char.IsHighSurrogate((char)input.CharAt(i - 1)))
             return;   // second half of a pair, already judged with the first
         if (char.IsSurrogate((char)c)) Error("surrogate-in-input-stream");
         else if (c is >= 0xFDD0 and <= 0xFDEF || (c & 0xFFFE) == 0xFFFE) Error("noncharacter-in-input-stream");
@@ -220,7 +224,7 @@ public sealed class Tokenizer
 
     bool Match(string s, StringComparison cmp = StringComparison.Ordinal)
     {
-        if (pos + s.Length > input.Length || string.Compare(input, pos, s, 0, s.Length, cmp) != 0) return false;
+        if (!input.Matches(pos, s, cmp)) return false;
         pos += s.Length;
         return true;
     }
@@ -346,9 +350,10 @@ public sealed class Tokenizer
 
     (string Name, string Chars)? FindNamed()   // longest match wins; legacy names also exist without ';'
     {
-        for (var len = Math.Min(MaxEntityLength, input.Length - pos); len > 0; len--)
-            if (Entities.TryGetValue(input.Substring(pos, len), out var chars))
-                return (input.Substring(pos, len), chars);
+        var ahead = input.Peek(pos, MaxEntityLength);
+        for (var len = ahead.Length; len > 0; len--)
+            if (Entities.TryGetValue(ahead.Substring(0, len), out var chars))
+                return (ahead.Substring(0, len), chars);
         return null;
     }
 
@@ -896,7 +901,7 @@ public sealed class Tokenizer
                     break;
                 }
                 pos += name.Length;
-                var next = pos < input.Length ? input[pos] : -1;
+                var next = input.CharAt(pos);
                 if (InAttribute && !name.EndsWith(";", StringComparison.Ordinal) && (next == '=' || IsAlnum(next)))
                     FlushRef("&" + name);   // historical quirk: keep "&notit=" etc. as plain text inside attributes
                 else

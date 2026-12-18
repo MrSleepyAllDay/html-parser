@@ -221,6 +221,24 @@ sealed class ReplacementEncoding : Encoding
     }
 
     public override int GetMaxCharCount(int byteCount) => byteCount == 0 ? 0 : 1;
+
+    // Decoding a stream in pieces must still give one U+FFFD for the whole input, not one per piece.
+    public override Decoder GetDecoder() => new OnceDecoder();
+
+    sealed class OnceDecoder : Decoder
+    {
+        bool emitted;
+        public override int GetCharCount(byte[] bytes, int index, int count) => emitted || count == 0 ? 0 : 1;
+
+        public override int GetChars(byte[] bytes, int byteIndex, int byteCount, char[] chars, int charIndex)
+        {
+            if (emitted || byteCount == 0) return 0;
+            emitted = true;
+            chars[charIndex] = '\uFFFD';
+            return 1;
+        }
+    }
+
     public override int GetByteCount(char[] chars, int index, int count) => 0;
     public override int GetBytes(char[] chars, int charIndex, int charCount, byte[] bytes, int byteIndex) => 0;
     public override int GetMaxByteCount(int charCount) => 0;

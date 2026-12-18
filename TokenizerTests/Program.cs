@@ -4,6 +4,7 @@ using System.Text.RegularExpressions;
 using HtmlParser;
 
 var dir = args.Length > 0 ? args[0] : "html5lib-tests/tokenizer";
+var stream = Environment.GetEnvironmentVariable("STREAM") == "1";      // read the input in tiny pieces
 var startStates = new Dictionary<string, State>
 {
     ["Data state"] = State.Data, ["PLAINTEXT state"] = State.Plaintext, ["RCDATA state"] = State.Rcdata,
@@ -58,11 +59,10 @@ foreach (var file in Directory.GetFiles(dir, "*.test").Order())
 
         foreach (var s in t.TryGetProperty("initialStates", out var st) ? st.EnumerateArray().Select(x => x.GetString()!) : new[] { "Data state" })
         {
-            var tk = new Tokenizer(Un(t.GetProperty("input").GetString()!))
-            {
-                State = startStates[s],
-                LastStartTag = t.TryGetProperty("lastStartTag", out var l) ? l.GetString()! : "",
-            };
+            var input = Un(t.GetProperty("input").GetString()!);
+            var tk = stream ? new Tokenizer(new TrickleReader(input)) : new Tokenizer(input);
+            tk.State = startStates[s];
+            tk.LastStartTag = t.TryGetProperty("lastStartTag", out var l) ? l.GetString()! : "";
             var got = Normalize(tk.Run().Where(x => x.Kind != TokenKind.Eof).Select(x => x.Kind switch
             {
                 TokenKind.Character => "C:" + x.Data,
@@ -86,3 +86,18 @@ foreach (var file in Directory.GetFiles(dir, "*.test").Order())
 }
 Console.WriteLine($"tokens: {pass} passed, {fail} failed; {skipped} skipped; error-code lists differing: {errorDiffs}");
 return fail == 0 ? 0 : 1;
+
+/// <summary>Hands out its text one to three characters per read, so every construct straddles reads (STREAM=1).</summary>
+sealed class TrickleReader : TextReader
+{
+    readonly string text;
+    int pos, turn;
+    public TrickleReader(string text) => this.text = text;
+    public override int Read(char[] buffer, int index, int count)
+    {
+        var n = Math.Min(Math.Min(count, 1 + turn++ % 3), text.Length - pos);
+        text.CopyTo(pos, buffer, index, n);
+        pos += n;
+        return n;
+    }
+}

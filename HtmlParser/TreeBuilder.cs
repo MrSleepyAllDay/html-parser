@@ -2,6 +2,18 @@ using System.Text;
 
 namespace HtmlParser;
 
+/// <summary>The parser's settings.</summary>
+public sealed record ParseOptions
+{
+    public static readonly ParseOptions Default = new();
+
+    /// <summary>The scripting flag: whether &lt;noscript&gt; content is raw text (on) or parsed as markup (off).</summary>
+    public bool Scripting { get; init; } = true;
+}
+
+/// <summary>What <see cref="Parser.ParseStream(Stream, string?, ParseOptions?, out StreamParseInfo)"/> found out about the bytes.</summary>
+public readonly record struct StreamParseInfo(string Encoding, bool EncodingChangeIgnored, List<string> Errors);
+
 /// <summary>
 /// Tree construction (spec 13.2.6). Drives <see cref="Tokenizer"/> and builds a <see cref="Document"/>.
 /// Scripting is not executed: a script element's contents are parsed as text and nothing runs.
@@ -47,8 +59,16 @@ public sealed partial class Parser
                 label = Sniffing.ExtractCharsetFromContentType(content);
         }
 
-        if (label is not null && HtmlEncoding.NameForLabel(label) is { } name) RequestedEncoding = name;
+        if (label is null || HtmlEncoding.NameForLabel(label) is not { } name) return;
+        RequestedEncoding = name;
+        if (OnEncodingRequest?.Invoke(name) == true) StopParsing();
     }
+
+    /// <summary>
+    /// Told the first encoding a &lt;meta&gt; asks for, while parsing bytes with tentative confidence.
+    /// Returns true to abandon this parse, because the bytes will be parsed again in that encoding.
+    /// </summary>
+    Func<string, bool>? OnEncodingRequest { get; set; }
 
     /// <summary>
     /// spec (4.2.5.3 pragma directives, "content language state"): a meta element's
@@ -77,15 +97,36 @@ public sealed partial class Parser
     /// <summary>Spec: "the parser is parsing template contents" — true inside a template, fragment case included.</summary>
     bool InTemplateContents => open.Exists(e => e.Is("template")) || (Fragment && templateModes.Count > 0);
 
-    Parser(string input) => tk = new Tokenizer(input);
+    Parser(Tokenizer tokenizer, ParseOptions options)
+    {
+        tk = tokenizer;
+        Scripting = options.Scripting;
+    }
 
     // ---- entry points --------------------------------------------------------------------------
 
     public static Document Parse(string html, bool scripting = true) => Parse(html, scripting, out _);
 
-    public static Document Parse(string html, bool scripting, out List<string> errors)
+    public static Document Parse(string html, bool scripting, out List<string> errors) =>
+        Parse(html, new ParseOptions { Scripting = scripting }, out errors);
+
+    public static Document Parse(string html, ParseOptions options, out List<string> errors)
     {
-        var p = new Parser(html) { Scripting = scripting };
+        var p = new Parser(new Tokenizer(html), options);
+        p.Run();
+        errors = p.Errors;
+        return p.doc;
+    }
+
+    /// <summary>
+    /// Parses text as it is read, so the markup itself is never held in memory whole (the resulting tree
+    /// still is). Use <see cref="ParseStream(Stream, string?, ParseOptions?)"/> for bytes.
+    /// </summary>
+    public static Document Parse(TextReader reader, ParseOptions? options = null) => Parse(reader, options, out _);
+
+    public static Document Parse(TextReader reader, ParseOptions? options, out List<string> errors)
+    {
+        var p = new Parser(new Tokenizer(reader), options ?? ParseOptions.Default);
         p.Run();
         errors = p.Errors;
         return p.doc;
@@ -102,30 +143,91 @@ public sealed partial class Parser
     public static Document ParseBytes(byte[] bytes, string? transportCharset, bool scripting,
                                       out string encodingUsed, out List<string> errors)
     {
-        var sniffed = Sniffing.Sniff(bytes, transportCharset);
-        var name = sniffed.Name;
+        var doc = ParseStream(new MemoryStream(bytes, writable: false), transportCharset,
+                              new ParseOptions { Scripting = scripting }, out var info);
+        encodingUsed = info.Encoding;
+        errors = info.Errors;
+        return doc;
+    }
 
-        for (var attempt = 0; ; attempt++)
+    public static Document ParseFile(string path, string? transportCharset = null, bool scripting = true)
+    {
+        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 4096, FileOptions.SequentialScan);
+        return ParseStream(stream, transportCharset, new ParseOptions { Scripting = scripting });
+    }
+
+    /// <summary>
+    /// Parses a byte stream as it is read: sniffs the encoding from the first 1024 bytes (BOM, transport
+    /// charset, prescan, fallback), then decodes a buffer at a time, so the markup is never held in memory
+    /// whole (the resulting tree still is). The stream is read to its end and not closed.
+    /// </summary>
+    public static Document ParseStream(Stream stream, string? transportCharset = null, ParseOptions? options = null) =>
+        ParseStream(stream, transportCharset, options, out _);
+
+    /// <summary>
+    /// As <see cref="ParseStream(Stream, string?, ParseOptions?)"/>, also reporting the encoding used.
+    /// A &lt;meta&gt; that names another encoding while the sniffed one is only tentative is the spec's
+    /// "change the encoding" step: a seekable stream is parsed again from where it started; otherwise the
+    /// decoder is switched in place if every byte so far was ASCII; otherwise the request is ignored and
+    /// <see cref="StreamParseInfo.EncodingChangeIgnored"/> says so.
+    /// </summary>
+    public static Document ParseStream(Stream stream, string? transportCharset, ParseOptions? options,
+                                       out StreamParseInfo info)
+    {
+        options ??= ParseOptions.Default;
+        var start = stream.CanSeek ? stream.Position : 0;
+        var prefix = ReadPrefix(stream);
+        var sniffed = Sniffing.Sniff(prefix, transportCharset);
+        var name = sniffed.Name;
+        var tentative = sniffed.Confidence == EncodingConfidence.Tentative;
+
+        while (true)
         {
-            var parser = new Parser(HtmlEncoding.Decode(bytes, name)) { Scripting = scripting };
+            var reader = new DecodingReader(stream, prefix, name);
+            var parser = new Parser(new Tokenizer(reader), options);
+            string? restartWith = null;
+            var ignored = false;
+
+            if (tentative)
+                parser.OnEncodingRequest = requested =>
+                {
+                    if (ChangeEncoding(requested, reader.EncodingName) is not { } changed) return false;
+                    if (stream.CanSeek) { restartWith = changed; return true; }
+                    if (!reader.TrySwitch(changed)) ignored = true;
+                    return false;
+                };
+
             parser.Run();
 
-            if (attempt == 0 && sniffed.Confidence == EncodingConfidence.Tentative
-                && parser.RequestedEncoding is { } requested
-                && ChangeEncoding(requested, name) is { } changed)
+            if (restartWith is not null)
             {
-                name = changed;
+                // The encoding is now certain: the re-parse does not consider another change.
+                stream.Position = start;
+                prefix = ReadPrefix(stream);
+                name = restartWith;
+                tentative = false;
                 continue;
             }
 
-            encodingUsed = name;
-            errors = parser.Errors;
+            info = new StreamParseInfo(reader.EncodingName, ignored, parser.Errors);
             return parser.doc;
         }
     }
 
-    public static Document ParseFile(string path, string? transportCharset = null, bool scripting = true) =>
-        ParseBytes(File.ReadAllBytes(path), transportCharset, scripting);
+    /// <summary>The first <see cref="Sniffing.PrescanLimit"/> bytes, or fewer if the stream ends first.</summary>
+    static byte[] ReadPrefix(Stream stream)
+    {
+        var buffer = new byte[Sniffing.PrescanLimit];
+        var n = 0;
+        while (n < buffer.Length)
+        {
+            var read = stream.Read(buffer, n, buffer.Length - n);
+            if (read <= 0) break;
+            n += read;
+        }
+        if (n < buffer.Length) Array.Resize(ref buffer, n);
+        return buffer;
+    }
 
     /// <summary>Spec: "change the encoding". Returns the encoding to re-parse with, or null to keep the current one.</summary>
     internal static string? ChangeEncoding(string requested, string current)
@@ -141,9 +243,12 @@ public sealed partial class Parser
     public static List<Node> ParseFragment(string html, Element contextElement, bool scripting = true) =>
         ParseFragment(html, contextElement, scripting, out _);
 
-    public static List<Node> ParseFragment(string html, Element contextElement, bool scripting, out List<string> errors)
+    public static List<Node> ParseFragment(string html, Element contextElement, bool scripting, out List<string> errors) =>
+        ParseFragment(html, contextElement, new ParseOptions { Scripting = scripting }, out errors);
+
+    public static List<Node> ParseFragment(string html, Element contextElement, ParseOptions options, out List<string> errors)
     {
-        var p = new Parser(html) { Scripting = scripting };
+        var p = new Parser(new Tokenizer(html), options);
         p.InitFragment(contextElement);
         p.Run();
         errors = p.Errors;
