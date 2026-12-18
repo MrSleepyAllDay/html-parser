@@ -170,6 +170,77 @@ Check(".c\\:d", "a.b", odd);
 Check("[id='e f']", "e f", odd);
 Check("#\\65 \\ f", "e f", odd);                            // hex escape plus an escaped space
 
+// :lang(): inherited lang/xml:lang, then the pragma-set default, then the transport's, by extended filtering
+void CheckIn(Node root, string selector, string expected, SelectorState? state = null)
+{
+    string actual;
+    try { actual = string.Join(",", root.QuerySelectorAll(selector, state).Select(e => e["id"] ?? e.Name)); }
+    catch (Exception ex) { actual = ex.GetType().Name + ": " + ex.Message; }
+    if (actual == expected) return;
+    failures++;
+    Console.WriteLine($"FAIL  {selector}\n        expected: {expected}\n        actual:   {actual}");
+}
+
+var langDoc = Parser.Parse("""
+    <html lang="de-Latn-DE"><head><meta http-equiv="content-language" content="fr"></head><body>
+    <p id="de">x</p><p id="en" lang="en-US">y <span id="unk" lang="">z</span></p>
+    <svg><g id="g" xml:lang="ja"/></svg><p id="pri" lang="x-private">w</p>
+    """);
+CheckIn(langDoc, "p:lang(de)", "de");
+CheckIn(langDoc, "p:lang(de-DE)", "de");                   // extended filtering skips the script subtag
+CheckIn(langDoc, "p:lang(\"*-DE\")", "de");
+CheckIn(langDoc, "p:lang(DE-latn)", "de");                 // case-insensitive
+CheckIn(langDoc, "p:lang(de-CH)", "");
+CheckIn(langDoc, ":lang(en)", "en");
+CheckIn(langDoc, "p:lang(fr, en)", "en");
+CheckIn(langDoc, "span:lang(en)", "");                     // lang="" is an unknown language
+CheckIn(langDoc, "span:lang('')", "unk");
+CheckIn(langDoc, "g:lang(ja)", "g");                       // xml:lang on a foreign element
+CheckIn(langDoc, "p:lang(x)", "pri");
+CheckSpecificity(":lang(en, fr)", "(0,1,0)");
+
+var pragmaDoc = Parser.Parse("""<meta http-equiv="Content-Language" content=" fr-CA "><p id="q">x</p>""");
+CheckIn(pragmaDoc, "p:lang(fr)", "q");
+var commaDoc = Parser.Parse("""<meta http-equiv="content-language" content="fr, en"><p id="q">x</p>""");
+CheckIn(commaDoc, "p:lang(fr)", "");                       // a comma makes the pragma ignored
+CheckIn(commaDoc, "p:lang(es)", "q", new SelectorState { DefaultLanguage = "es-MX" });
+if (pragmaDoc.DefaultLanguage != "fr-CA") { failures++; Console.WriteLine($"FAIL  DefaultLanguage = {pragmaDoc.DefaultLanguage}"); }
+CheckThrows(":lang()");
+CheckThrows(":lang(en,)");
+
+// pseudo-classes that need a SelectorState; with none they match nothing
+var stateDoc = Parser.Parse("""
+    <div id="o"><a id="l1" href="/a">a</a><a id="l2" href="/b">b</a><a id="anchor" name="sec%201">c</a>
+    <form id="fm"><input id="f"></form></div>
+    """);
+var l1 = stateDoc.GetElementById("l1")!;
+var input = stateDoc.GetElementById("f")!;
+var state = new SelectorState
+{
+    Hovered = l1, Active = l1, Focused = input,
+    Target = stateDoc.FindTarget("#l2"),
+    IsVisited = e => e["href"] == "/a",
+};
+CheckIn(stateDoc, "div:hover, a:hover", "o,l1", state);
+CheckIn(stateDoc, "a:active", "l1", state);
+CheckIn(stateDoc, ":focus", "f", state);
+CheckIn(stateDoc, ":focus-visible", "", state);
+CheckIn(stateDoc, ":focus-visible", "f", new SelectorState { Focused = input, FocusVisible = true });
+CheckIn(stateDoc, "div:focus-within, form:focus-within", "o,fm", state);
+CheckIn(stateDoc, ":target", "l2", state);
+CheckIn(stateDoc, "div:target-within", "o", state);
+CheckIn(stateDoc, "a:visited", "l1", state);
+CheckIn(stateDoc, "a:link", "l2", state);
+CheckIn(stateDoc, "a:any-link", "l1,l2", state);
+CheckIn(stateDoc, ":hover, :focus, :target, :visited, :active", "");
+CheckIn(stateDoc, "a:link", "l1,l2");
+if (stateDoc.FindTarget("sec%201")?["id"] != "anchor")       // the raw fragment is tried before decoding
+{ failures++; Console.WriteLine("FAIL  FindTarget by <a name>"); }
+if (stateDoc.FindTarget("top") is not null || stateDoc.FindTarget("") is not null)
+{ failures++; Console.WriteLine("FAIL  FindTarget(top / empty) should be null"); }
+if (!input.Matches(":focus", state) || input.Closest("div:focus-within", state)?["id"] != "o")
+{ failures++; Console.WriteLine("FAIL  Matches/Closest with a state"); }
+
 // specificity: the examples from Selectors 4, plus the functional pseudo-classes
 void CheckSpecificity(string selector, string expected)
 {

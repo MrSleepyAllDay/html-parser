@@ -124,7 +124,7 @@ public sealed partial class Parser
             {
                 case "html": InBody(t); return;
                 case "base" or "basefont" or "bgsound" or "link" or "meta":
-                    if (t.Data == "meta") NoteMetaEncoding(t);
+                    if (t.Data == "meta") { NoteMetaEncoding(t); NoteContentLanguage(t); }
                     InsertHtmlElement(t);
                     open.RemoveAt(open.Count - 1);
                     Ack();

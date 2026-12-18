@@ -39,6 +39,12 @@ public sealed class Document : Node
 {
     /// <summary>"no-quirks", "quirks" or "limited-quirks".</summary>
     public string Mode { get; set; } = "no-quirks";
+
+    /// <summary>
+    /// The pragma-set default language: what the last &lt;meta http-equiv="content-language"&gt; declared,
+    /// or null. :lang() falls back to it for elements with no lang attribute in their ancestry.
+    /// </summary>
+    public string? DefaultLanguage { get; set; }
 }
 
 public sealed class DocumentFragment : Node { }

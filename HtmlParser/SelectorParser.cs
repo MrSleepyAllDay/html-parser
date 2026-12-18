@@ -230,8 +230,27 @@ public static partial class Selectors
                     return new PseudoSel(name, null, a, b, null);
                 }
 
+                case "lang":
+                    return new LangSel(new SelectorParser(args, relative: false).ParseLanguageRanges());
+
                 default:
                     throw new SelectorException($"unsupported functional pseudo-class :{name}()");
+            }
+        }
+
+        /// <summary>The argument of :lang(): a comma-separated list of identifiers or strings ("*-CH" needs quotes).</summary>
+        List<string> ParseLanguageRanges()
+        {
+            var ranges = new List<string>();
+            while (true)
+            {
+                SkipWs();
+                if (End) Fail("expected a language range");
+                ranges.Add(Cur is '"' or '\'' ? ReadString() : ReadIdent());
+                SkipWs();
+                if (End) return ranges;
+                if (Cur != ',') Fail("expected ','");
+                i++;
             }
         }
 

@@ -49,6 +49,25 @@ public sealed partial class Parser
 
         if (label is not null && HtmlEncoding.NameForLabel(label) is { } name) RequestedEncoding = name;
     }
+
+    /// <summary>
+    /// spec (4.2.5.3 pragma directives, "content language state"): a meta element's
+    /// http-equiv="content-language" sets the pragma-set default language, unless its value has a comma.
+    /// </summary>
+    void NoteContentLanguage(Token t)
+    {
+        if (Fragment) return;                     // the element is not inserted into this document
+        var httpEquiv = t.Attrs?.Find(a => a.Name == "http-equiv").Value;
+        var content = t.Attrs?.Find(a => a.Name == "content").Value;
+        if (content is null || !string.Equals(httpEquiv, "content-language", StringComparison.OrdinalIgnoreCase)) return;
+        if (content.IndexOf(',') >= 0) return;
+
+        var start = 0;
+        while (start < content.Length && content[start] is '\t' or '\n' or '\f' or '\r' or ' ') start++;
+        var end = start;
+        while (end < content.Length && content[end] is not ('\t' or '\n' or '\f' or '\r' or ' ')) end++;
+        if (end > start) doc.DefaultLanguage = content.Substring(start, end - start);
+    }
     public List<string> Errors => tk.Errors;
 
     Element CurrentNode => open[^1];
