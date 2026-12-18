@@ -46,6 +46,9 @@ jobs:
       - name: Encoding suite
         run: dotnet run -c Release --no-build --project EncodingTests -- html5lib-tests/encoding
 
+      - name: API tests
+        run: dotnet run -c Release --no-build --project ApiTests
+
       - name: Round-trip smoke test
         run: dotnet run -c Release --no-build --project Smoke
 

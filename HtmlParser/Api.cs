@@ -1,7 +1,7 @@
 namespace HtmlParser;
 
 /// <summary>Small conveniences on top of the parsed tree: finding elements and replacing their contents.</summary>
-public static class Dom
+public static partial class Dom
 {
     static readonly char[] SpaceSeparator = { ' ' };
 
