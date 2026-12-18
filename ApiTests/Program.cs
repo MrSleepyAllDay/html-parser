@@ -133,8 +133,76 @@ string BodyText(Document d) => d.GetElementsByTagName("body").First().TextConten
     if (peakMb > 32) { failures++; Console.WriteLine($"FAIL  64 MB stream: peak managed memory grew by {peakMb:F1} MB"); }
 }
 
+// ---- scripting: a host in C# stands in for a script engine ---------------------------------------
+
+{
+    // Each script's text (or src) names what it does, so the host needs no interpreter.
+    var log = new List<string>();
+    ScriptContext? kept = null;
+    var host = new LambdaHost(ctx =>
+    {
+        var name = ctx.Src ?? ctx.Text;
+        log.Add($"{name}:{ctx.Kind}");
+        switch (name)
+        {
+            case "w-i": ctx.Write("<i>b"); break;
+            case "w-split-tag": ctx.Write("<b"); ctx.Write(" id=x>y"); break;
+            case "w-split-ref": ctx.Write("&am"); ctx.Write("p;!"); break;
+            case "w-lines": ctx.WriteLine("one"); ctx.Write("two"); break;
+            case "a.js": ctx.Write("<p>from-a</p>"); break;
+            case "w-ext": ctx.Write("<script src=b.js></script>Y"); break;
+            case "b.js": ctx.Write("B"); break;
+            case "d.js": ctx.Write("ignored"); break;            // after parsing: no insertion point, so ignored
+            case "keep": kept = ctx; break;
+        }
+    });
+
+    string Run(string html, bool scripting = true)
+    {
+        log.Clear();
+        // <body> first, so the scripts land in the body rather than the head.
+        var d = Parser.Parse("<body>" + html, new ParseOptions { ScriptHost = host, Scripting = scripting }, out _);
+        return Html.Serialize(d.GetElementsByTagName("body").First());
+    }
+
+    Check("write", Run("a<script>w-i</script>c"), "a<script>w-i</script><i>bc</i>");
+    Check("a tag split across two writes", Run("<script>w-split-tag</script>z"), "<script>w-split-tag</script><b id=\"x\">yz</b>");
+    Check("a reference split across two writes", Run("<script>w-split-ref</script>"), "<script>w-split-ref</script>&amp;!");
+    Check("writeln", Run("<script>w-lines</script>"), "<script>w-lines</script>one\ntwo");
+    Check("parsing-blocking external script", Run("<script src=a.js></script>X"), "<script src=\"a.js\"></script><p>from-a</p>X");
+    Check("blocking script written by a script", Run("<script>w-ext</script>Z"),
+          "<script>w-ext</script><script src=\"b.js\"></script>BYZ");
+    Check("blocking script order", string.Join(" ", log), "w-ext:Classic b.js:Classic");
+
+    Run("<script defer src=d.js></script><script async src=e.js></script><script type=module>m</script>" +
+        "<script>i</script><script type=text/plain>data</script><script nomodule>nm</script>" +
+        "<script type=importmap>{}</script><svg><script>s</script></svg>");
+    Check("execution order and kinds", string.Join(" ", log),
+          "i:Classic {}:ImportMap s:Classic d.js:Classic m:Module e.js:Classic");
+
+    Run("<script>i</script>", scripting: false);
+    Check("scripting off runs nothing", log.Count, 0);
+    Check("fragments run nothing",
+          Parser.ParseFragment("<script>i</script>", new Element("div"), new ParseOptions { ScriptHost = host }, out _).Count + log.Count, 1);
+
+    Run("<script>keep</script>");
+    CheckThrows<InvalidOperationException>("document.write after parsing", () => kept!.Write("x"));
+
+    // Streaming input and document.write together.
+    log.Clear();
+    var streamed = Parser.Parse(new StringReader("a<script>w-i</script>c"), new ParseOptions { ScriptHost = host });
+    Check("write while streaming", Html.Serialize(streamed.GetElementsByTagName("body").First()), "a<script>w-i</script><i>bc</i>");
+}
+
 Console.WriteLine(failures == 0 ? "api: all checks passed" : $"api: {failures} failed");
 return failures == 0 ? 0 : 1;
+
+sealed class LambdaHost : IScriptHost
+{
+    readonly Action<ScriptContext> run;
+    public LambdaHost(Action<ScriptContext> run) => this.run = run;
+    public void Execute(ScriptContext context) => run(context);
+}
 
 /// <summary>A non-seekable stream that hands out at most <c>step</c> bytes per read.</summary>
 sealed class ByteTrickle : Stream

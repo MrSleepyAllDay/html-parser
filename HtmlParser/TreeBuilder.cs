@@ -9,6 +9,12 @@ public sealed record ParseOptions
 
     /// <summary>The scripting flag: whether &lt;noscript&gt; content is raw text (on) or parsed as markup (off).</summary>
     public bool Scripting { get; init; } = true;
+
+    /// <summary>
+    /// Runs the document's scripts as they are parsed, document.write() included. Null (the default)
+    /// runs nothing. Needs <see cref="Scripting"/>; never used for fragments, whose scripts do not run.
+    /// </summary>
+    public IScriptHost? ScriptHost { get; init; }
 }
 
 /// <summary>What <see cref="Parser.ParseStream(Stream, string?, ParseOptions?, out StreamParseInfo)"/> found out about the bytes.</summary>
@@ -61,7 +67,7 @@ public sealed partial class Parser
 
         if (label is null || HtmlEncoding.NameForLabel(label) is not { } name) return;
         RequestedEncoding = name;
-        if (OnEncodingRequest?.Invoke(name) == true) StopParsing();
+        if (OnEncodingRequest?.Invoke(name) == true) { abandoned = true; StopParsing(); }
     }
 
     /// <summary>
@@ -101,6 +107,7 @@ public sealed partial class Parser
     {
         tk = tokenizer;
         Scripting = options.Scripting;
+        host = options.ScriptHost;
     }
 
     // ---- entry points --------------------------------------------------------------------------
@@ -281,29 +288,6 @@ public sealed partial class Parser
         ResetInsertionMode();
     }
 
-    void Run()
-    {
-        foreach (var token in tk.Run())
-        {
-            var t = token;
-            if (ignoreNextLf)
-            {
-                ignoreNextLf = false;
-                if (t.Kind == TokenKind.Character && t.Data == "\n") continue;
-            }
-
-            ack = false;
-            do { reprocess = false; Dispatch(t); } while (reprocess);
-            if (t.SelfClosing && !ack) Error("non-void-html-element-start-tag-with-trailing-solidus");
-            if (stopped) break;
-
-            // The tokenizer has not read past this token yet, so CDATA support can still be set for it.
-            tk.AllowCdata = open.Count > 0 && AdjustedCurrentNode.Namespace != Ns.Html;
-        }
-
-        UpdateSelectedContents();
-    }
-
     /// <summary>
     /// A select's selected option mirrors its children into the select's selectedcontent element
     /// (spec: the option element's "children parsed" steps). Run once the tree is complete, since the
@@ -466,9 +450,20 @@ public sealed partial class Parser
     {
         var place = AppropriatePlace();
         var e = CreateElementForToken(t, ns, place.Parent);
-        place.Parent.InsertBefore(e, place.Before);
+        InsertIfPossible(place, e);
         open.Add(e);
         return e;
+    }
+
+    /// <summary>
+    /// Spec: "if it is possible to insert element at the adjusted insertion location". It always is, unless
+    /// a script has moved things so that the location is the Document itself, which may hold one element.
+    /// The element still goes on the stack of open elements.
+    /// </summary>
+    static void InsertIfPossible((Node Parent, Node? Before) place, Element e)
+    {
+        if (place.Parent is Document d && d.Children.Exists(c => c is Element)) return;
+        place.Parent.InsertBefore(e, place.Before);
     }
 
     void InsertCharacters(string s)
@@ -549,8 +544,26 @@ public sealed partial class Parser
 
     // ---- active formatting elements (13.2.4.3) ----------------------------------------------------------
 
+    // spec: an entry in the list of active formatting elements remembers "the token for which the element
+    // was created". Reconstruction, the adoption agency and the Noah's Ark clause work from that token's
+    // attributes, which a script may since have changed on the element itself.
+    readonly Dictionary<Element, List<Attr>> formattingTokens = new();
+
+    List<Attr> TokenAttributes(Element e) => formattingTokens.TryGetValue(e, out var a) ? a : e.Attributes;
+
+    /// <summary>Spec: "create an element for the token for which the element entry was created".</summary>
+    Element CreateFromFormattingToken(Element entry)
+    {
+        var attrs = TokenAttributes(entry);
+        var e = new Element(entry.Name, entry.Namespace) { Form = entry.Form };
+        foreach (var a in attrs) e.AddAttribute(a);
+        formattingTokens[e] = attrs;
+        return e;
+    }
+
     void PushFormatting(Element e)
     {
+        formattingTokens[e] = new List<Attr>(e.Attributes);
         var count = 0;
         for (var i = formatting.Count - 1; i >= 0; i--)
         {
@@ -565,9 +578,12 @@ public sealed partial class Parser
         formatting.Add(e);
     }
 
-    static bool SameAttributes(Element a, Element b) =>
-        a.Attributes.Count == b.Attributes.Count
-        && a.Attributes.All(x => b.Attributes.Any(y => y.QualifiedName == x.QualifiedName && y.Value == x.Value));
+    bool SameAttributes(Element a, Element b)
+    {
+        var x = TokenAttributes(a);
+        var y = TokenAttributes(b);
+        return x.Count == y.Count && x.All(p => y.Any(q => q.QualifiedName == p.QualifiedName && q.Value == p.Value));
+    }
 
     void ReconstructFormatting()
     {
@@ -588,9 +604,8 @@ public sealed partial class Parser
     Element CloneForInsertion(Element source)
     {
         var place = AppropriatePlace();
-        var clone = new Element(source.Name, source.Namespace) { Form = source.Form };
-        foreach (var a in source.Attributes) clone.AddAttribute(a);
-        place.Parent.InsertBefore(clone, place.Before);
+        var clone = CreateFromFormattingToken(source);
+        InsertIfPossible(place, clone);
         open.Add(clone);
         return clone;
     }

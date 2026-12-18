@@ -172,18 +172,37 @@ public sealed class Tokenizer
 
     public IEnumerable<Token> Run()
     {
-        while (true)
+        while (NextToken() is { } t)
         {
-            // The consumer may change State / AllowCdata between tokens; Step() only runs once the queue is empty.
-            while (output.Count > 0)
-            {
-                var t = output.Dequeue();
-                yield return t;
-                if (t.Kind == TokenKind.Eof) yield break;
-            }
-            Step();
+            yield return t;
+            if (t.Kind == TokenKind.Eof) yield break;
         }
     }
+
+    /// <summary>
+    /// The next token, or null when a nested invocation (inside document.write) has reached the insertion
+    /// point. The consumer may change State / AllowCdata between tokens: Step() only runs once the queue is empty.
+    /// </summary>
+    public Token? NextToken()
+    {
+        while (output.Count == 0)
+        {
+            var (atPos, atState) = (pos, state);
+            try { Step(); }
+            catch (InputStream.NeedInput)
+            {
+                // Lookahead never follows a change in a step, so restoring these two undoes it.
+                (pos, state) = (atPos, atState);
+                return null;
+            }
+        }
+        return output.Dequeue();
+    }
+
+    internal InputStream Input => input;
+
+    /// <summary>The position of the next input character.</summary>
+    internal long Position => pos;
 
     // ---- character classes ---------------------------------------------------------------------
 

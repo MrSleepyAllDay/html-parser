@@ -14,7 +14,8 @@ var failedFiles = new Dictionary<string, int>();
 foreach (var file in Directory.GetFiles(dir, "*.dat").Order())
 {
     var name = Path.GetFileName(file);
-    if (name.StartsWith("scripted_")) continue;           // these need a scripting engine
+    // The scripted tests run their scripts in Jint; the others assume scripts are never executed.
+    var scripted = name.StartsWith("scripted_", StringComparison.Ordinal);
     if (only is not null && name != only) continue;
 
     foreach (var test in ParseFile(File.ReadAllText(file).Replace("\r\n", "\n")))
@@ -28,9 +29,14 @@ foreach (var file in Directory.GetFiles(dir, "*.dat").Order())
             {
                 if (test.Fragment is null)
                 {
+                    var options = new ParseOptions
+                    {
+                        Scripting = scripting,
+                        ScriptHost = scripted && scripting ? new JintHost() : null,
+                    };
                     var doc = stream
-                        ? Parser.Parse(new TrickleReader(test.Data), new ParseOptions { Scripting = scripting }, out errors)
-                        : Parser.Parse(test.Data, scripting, out errors);
+                        ? Parser.Parse(new TrickleReader(test.Data), options, out errors)
+                        : Parser.Parse(test.Data, options, out errors);
                     actual = TestSerializer.Serialize(doc);
                 }
                 else

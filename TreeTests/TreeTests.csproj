@@ -8,4 +8,7 @@
   <ItemGroup>
     <ProjectReference Include="../HtmlParser/HtmlParser.csproj" />
   </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="Jint" Version="4.18.2" />
+  </ItemGroup>
 </Project>

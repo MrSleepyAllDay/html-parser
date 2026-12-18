@@ -46,12 +46,14 @@ sealed class InputStream
     public int CharAt(long i)
     {
         if (i < offset) throw new InvalidOperationException($"input position {i} was already discarded (now at {offset})");
+        Guard(i + 1);
         return Fill(i + 1) ? buf[i - offset] : -1;
     }
 
     /// <summary>Up to <paramref name="max"/> characters from position <paramref name="i"/>; fewer at the end of the input.</summary>
     public string Peek(long i, int max)
     {
+        Guard(i + max);
         Fill(i + max);
         var n = (int)Math.Max(0, Math.Min(max, Available - i));
         return new string(buf, (int)(i - offset), n);
@@ -60,9 +62,62 @@ sealed class InputStream
     /// <summary>Whether the input at <paramref name="i"/> starts with <paramref name="s"/>.</summary>
     public bool Matches(long i, string s, StringComparison cmp)
     {
+        Guard(i + s.Length);
         if (!Fill(i + s.Length)) return false;
         return string.Compare(new string(buf, (int)(i - offset), s.Length), s, cmp) == 0;
     }
+
+    // ---- the insertion point, for document.write (spec 13.2.3.5) ------------------------------------
+
+    readonly List<long?> savedInsertionPoints = new();
+
+    /// <summary>Where document.write inserts text; null is the spec's "undefined".</summary>
+    public long? InsertionPoint { get; private set; }
+
+    /// <summary>
+    /// Set while a nested invocation of the tokenizer runs (inside document.write): it must stop when it
+    /// reaches the insertion point, as though the input ended there, and resume once more text arrives.
+    /// </summary>
+    public bool StopAtInsertionPoint { get; set; }
+
+    /// <summary>Sets the insertion point, remembering the old one for <see cref="PopInsertionPoint"/>.</summary>
+    public void PushInsertionPoint(long? at)
+    {
+        savedInsertionPoints.Add(InsertionPoint);
+        InsertionPoint = at;
+    }
+
+    public void PopInsertionPoint()
+    {
+        InsertionPoint = savedInsertionPoints[^1];
+        savedInsertionPoints.RemoveAt(savedInsertionPoints.Count - 1);
+    }
+
+    /// <summary>
+    /// Spec: "insert input into the input stream just before the insertion point". The insertion point
+    /// stays after the new text, and so do the saved insertion points of enclosing scripts, which are
+    /// positions in the same stream.
+    /// </summary>
+    public void InsertAtInsertionPoint(string s)
+    {
+        var at = InsertionPoint ?? throw new InvalidOperationException("there is no insertion point");
+        Insert(at, s);
+        InsertionPoint = at + s.Length;
+        for (var k = 0; k < savedInsertionPoints.Count; k++)
+            if (savedInsertionPoints[k] is { } p && p >= at) savedInsertionPoints[k] = p + s.Length;
+    }
+
+    /// <summary>Stops a nested tokenizer that needs input at or past the insertion point.</summary>
+    void Guard(long upTo)
+    {
+        if (StopAtInsertionPoint && InsertionPoint is { } ip && upTo > ip) throw new NeedInput();
+    }
+
+    /// <summary>
+    /// Thrown when the tokenizer must wait for more input. It is caught around a single tokenizer step,
+    /// which is then retried from its start: no step changes anything before it looks ahead.
+    /// </summary>
+    internal sealed class NeedInput : Exception { }
 
     /// <summary>Lets go of everything before <paramref name="before"/> once enough has accumulated.</summary>
     public void Discard(long before)

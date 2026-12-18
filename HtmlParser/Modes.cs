@@ -252,8 +252,10 @@ public sealed partial class Parser
         }
         if (t.Kind == TokenKind.EndTag)
         {
+            var current = CurrentNode;
             open.RemoveAt(open.Count - 1);
             mode = originalMode;
+            if (t.Data == "script" && current.Is("script") && host is not null) RunScriptElement(current, svg: false);
         }
     }
 

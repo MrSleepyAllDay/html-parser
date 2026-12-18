@@ -524,8 +524,7 @@ public sealed partial class Parser
                 if (inner > 3 && formatting.Contains(node)) formatting.Remove(node);
                 if (!formatting.Contains(node)) { open.RemoveAt(nodeIndex); continue; }
 
-                var replacement = new Element(node.Name, node.Namespace) { Form = node.Form };
-                foreach (var a in node.Attributes) replacement.AddAttribute(a);
+                var replacement = CreateFromFormattingToken(node);
                 formatting[formatting.IndexOf(node)] = replacement;
                 open[nodeIndex] = replacement;
                 node = replacement;
@@ -539,8 +538,7 @@ public sealed partial class Parser
             var place = AppropriatePlace(commonAncestor);
             place.Parent.InsertBefore(lastNode, place.Before);
 
-            var newFmt = new Element(fmt.Name, fmt.Namespace) { Form = fmt.Form };
-            foreach (var a in fmt.Attributes) newFmt.AddAttribute(a);
+            var newFmt = CreateFromFormattingToken(fmt);
             foreach (var child in furthestBlock.Children.ToList()) newFmt.Append(child);
             furthestBlock.Append(newFmt);
 
@@ -632,7 +630,9 @@ public sealed partial class Parser
                 }
                 if (t.Data == "script" && CurrentNode.Namespace == Ns.Svg && CurrentNode.Name == "script")
                 {
+                    var svgScript = CurrentNode;
                     open.RemoveAt(open.Count - 1);
+                    if (host is not null) RunScriptElement(svgScript, svg: true);
                     return;
                 }
                 if (CurrentNode.Name.ToLowerInvariant() != t.Data) Error("unexpected-end-tag");
