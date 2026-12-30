@@ -662,11 +662,13 @@ public sealed partial class Parser
         mode = Mode.InBody;
     }
 
-    void PushTemplateMode()
+    /// <summary>
+    /// Spec: "push a template insertion mode". The namespace is that of the template's contents, not of its
+    /// parent: a template in an integration point such as foreignObject still holds HTML.
+    /// </summary>
+    void PushTemplateMode(string contentNamespace)
     {
-        // The namespace of the template's contents decides the mode; only HTML content uses "in template".
-        var ns = open.Count > 1 ? open[^2].Namespace : Ns.Html;
-        var m = ns == Ns.Html ? Mode.InTemplate : Mode.InBody;
+        var m = contentNamespace == Ns.Html ? Mode.InTemplate : Mode.InBody;
         templateModes.Add(m);
         mode = m;
     }

@@ -305,6 +305,14 @@ string BodyText(Document d) => d.GetElementsByTagName("body").First().TextConten
     var svgDoc = Parser.Parse("<body><svg><?marker name='s'></svg><template for=s><circle r=1></circle></template>");
     Check("content patched into SVG is SVG", svgDoc.Descendants().OfType<Element>().FirstOrDefault(e => e.Name == "circle")?.Namespace, Ns.Svg);
 
+    // The template's own contents decide its insertion mode, not its parent's namespace: these parents are
+    // SVG and MathML elements, but integration points, so table parts must survive as in any template.
+    foreach (var (open, close) in new[] { ("<svg><foreignObject>", "</foreignObject></svg>"), ("<svg><desc>", "</desc></svg>"),
+                                          ("<math><mi>", "</mi></math>") })
+        foreach (var part in new[] { "<tr><td>x</td></tr>", "<td>x</td>", "<col>" })
+            Check($"{part} in a template in {open}", Body($"{open}<template>{part}</template>{close}"),
+                  $"{open}<template>{part}</template>{close}");
+
     var fragment = Parser.ParseFragment("<?marker name='f'>b<template for=f>a</template>", new Element("div"));
     Check("in a fragment", Ids(fragment), "\"a\",\"b\"");
 

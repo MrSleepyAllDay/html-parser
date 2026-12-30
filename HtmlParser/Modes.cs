@@ -142,11 +142,8 @@ public sealed partial class Parser
                     var tpl = InsertTemplate(t);
                     formatting.Add(null);
                     if (open.Exists(e => e.Is("body"))) framesetOk = false;
-                    mode = Mode.InTemplate;
-                    PushTemplateMode();
-                    // spec: a patching template's contents are parsed as content of what they patch into.
-                    if (tpl.InsertionTarget is not null && CurrentNode == tpl)
-                        templateModes[^1] = mode = tpl.TemplateContentNamespace == Ns.Html ? Mode.InTemplate : Mode.InBody;
+                    // spec: HTML, unless a patching template's contents go into foreign content.
+                    PushTemplateMode(tpl.TemplateContentNamespace);
                     return;
                 }
                 case "head": Error("unexpected-start-tag"); return;
