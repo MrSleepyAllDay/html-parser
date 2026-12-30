@@ -124,7 +124,7 @@ public sealed partial class Parser
             {
                 case "html": InBody(t); return;
                 case "base" or "basefont" or "bgsound" or "link" or "meta":
-                    if (t.Data == "meta") NoteMetaEncoding(t);
+                    if (t.Data == "meta") { NoteMetaEncoding(t); NoteContentLanguage(t); }
                     InsertHtmlElement(t);
                     open.RemoveAt(open.Count - 1);
                     Ack();
@@ -138,13 +138,14 @@ public sealed partial class Parser
                     return;
                 case "script": ParseTextElement(t, State.ScriptData); return;
                 case "template":
-                    var tpl = InsertHtmlElement(t);
-                    tpl.Content = new DocumentFragment();
+                {
+                    var tpl = InsertTemplate(t);
                     formatting.Add(null);
                     if (open.Exists(e => e.Is("body"))) framesetOk = false;
-                    mode = Mode.InTemplate;
-                    PushTemplateMode();
+                    // spec: HTML, unless a patching template's contents go into foreign content.
+                    PushTemplateMode(tpl.TemplateContentNamespace);
                     return;
+                }
                 case "head": Error("unexpected-start-tag"); return;
             }
 
@@ -157,6 +158,16 @@ public sealed partial class Parser
                     if (!open.Exists(e => e.Is("template"))) { Error("unexpected-end-tag"); return; }
                     GenerateImpliedEndTagsThoroughly();
                     if (!CurrentNode.Is("template")) Error("unexpected-end-tag");
+
+                    // spec: a patching template's markers go once its contents are in place.
+                    var template = open.FindLast(e => e.Is("template"))!;
+                    if (template.InsertionTarget is not null)
+                    {
+                        template.InsertionStart?.Remove();
+                        template.InsertionEnd?.Remove();
+                        template.InsertionTarget = template.InsertionStart = template.InsertionEnd = null;
+                    }
+
                     PopUntil("template");
                     ClearFormattingToMarker();
                     if (templateModes.Count > 0) templateModes.RemoveAt(templateModes.Count - 1);
@@ -252,8 +263,10 @@ public sealed partial class Parser
         }
         if (t.Kind == TokenKind.EndTag)
         {
+            var current = CurrentNode;
             open.RemoveAt(open.Count - 1);
             mode = originalMode;
+            if (t.Data == "script" && current.Is("script") && host is not null) RunScriptElement(current, svg: false);
         }
     }
 

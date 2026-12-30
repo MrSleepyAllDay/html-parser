@@ -40,11 +40,21 @@ jobs:
       - name: Tree-construction suite
         run: dotnet run -c Release --no-build --project TreeTests -- wpt/html/syntax/parsing/resources
 
+      - name: Tokenizer and tree-construction suites, input read in tiny pieces
+        env:
+          STREAM: '1'
+        run: |
+          dotnet run -c Release --no-build --project TokenizerTests -- html5lib-tests/tokenizer
+          dotnet run -c Release --no-build --project TreeTests -- wpt/html/syntax/parsing/resources
+
       - name: Selector tests
         run: dotnet run -c Release --no-build --project SelectorTests
 
       - name: Encoding suite
         run: dotnet run -c Release --no-build --project EncodingTests -- html5lib-tests/encoding
+
+      - name: API tests
+        run: dotnet run -c Release --no-build --project ApiTests
 
       - name: Round-trip smoke test
         run: dotnet run -c Release --no-build --project Smoke

@@ -2,9 +2,35 @@ using System.Text;
 
 namespace HtmlParser;
 
+/// <summary>The parser's settings.</summary>
+public sealed record ParseOptions
+{
+    public static readonly ParseOptions Default = new();
+
+    /// <summary>The scripting flag: whether &lt;noscript&gt; content is raw text (on) or parsed as markup (off).</summary>
+    public bool Scripting { get; init; } = true;
+
+    /// <summary>
+    /// Runs the document's scripts as they are parsed, document.write() included. Null (the default)
+    /// runs nothing. Needs <see cref="Scripting"/>; never used for fragments, whose scripts do not run.
+    /// </summary>
+    public IScriptHost? ScriptHost { get; init; }
+
+    /// <summary>
+    /// The document's "allow declarative shadow roots": whether &lt;template shadowrootmode="open|closed"&gt;
+    /// attaches a <see cref="ShadowRoot"/> to its parent instead of staying a template. Off by default, as
+    /// for DOMParser and innerHTML; on, as for a page a browser loads, or parseHTMLUnsafe and setHTMLUnsafe.
+    /// </summary>
+    public bool DeclarativeShadowRoots { get; init; }
+}
+
+/// <summary>What <see cref="Parser.ParseStream(Stream, string?, ParseOptions?, out StreamParseInfo)"/> found out about the bytes.</summary>
+public readonly record struct StreamParseInfo(string Encoding, bool EncodingChangeIgnored, List<string> Errors);
+
 /// <summary>
 /// Tree construction (spec 13.2.6). Drives <see cref="Tokenizer"/> and builds a <see cref="Document"/>.
-/// Scripting is not executed: a script element's contents are parsed as text and nothing runs.
+/// Scripts run only through an <see cref="IScriptHost"/> given in <see cref="ParseOptions.ScriptHost"/>; without
+/// one, a script element's contents are parsed as text and nothing runs.
 /// </summary>
 public sealed partial class Parser
 {
@@ -47,7 +73,34 @@ public sealed partial class Parser
                 label = Sniffing.ExtractCharsetFromContentType(content);
         }
 
-        if (label is not null && HtmlEncoding.NameForLabel(label) is { } name) RequestedEncoding = name;
+        if (label is null || HtmlEncoding.NameForLabel(label) is not { } name) return;
+        RequestedEncoding = name;
+        if (OnEncodingRequest?.Invoke(name) == true) { abandoned = true; StopParsing(); }
+    }
+
+    /// <summary>
+    /// Told the first encoding a &lt;meta&gt; asks for, while parsing bytes with tentative confidence.
+    /// Returns true to abandon this parse, because the bytes will be parsed again in that encoding.
+    /// </summary>
+    Func<string, bool>? OnEncodingRequest { get; set; }
+
+    /// <summary>
+    /// spec (4.2.5.3 pragma directives, "content language state"): a meta element's
+    /// http-equiv="content-language" sets the pragma-set default language, unless its value has a comma.
+    /// </summary>
+    void NoteContentLanguage(Token t)
+    {
+        if (Fragment) return;                     // the element is not inserted into this document
+        var httpEquiv = t.Attrs?.Find(a => a.Name == "http-equiv").Value;
+        var content = t.Attrs?.Find(a => a.Name == "content").Value;
+        if (content is null || !string.Equals(httpEquiv, "content-language", StringComparison.OrdinalIgnoreCase)) return;
+        if (content.IndexOf(',') >= 0) return;
+
+        var start = 0;
+        while (start < content.Length && content[start] is '\t' or '\n' or '\f' or '\r' or ' ') start++;
+        var end = start;
+        while (end < content.Length && content[end] is not ('\t' or '\n' or '\f' or '\r' or ' ')) end++;
+        if (end > start) doc.DefaultLanguage = content.Substring(start, end - start);
     }
     public List<string> Errors => tk.Errors;
 
@@ -58,15 +111,38 @@ public sealed partial class Parser
     /// <summary>Spec: "the parser is parsing template contents" — true inside a template, fragment case included.</summary>
     bool InTemplateContents => open.Exists(e => e.Is("template")) || (Fragment && templateModes.Count > 0);
 
-    Parser(string input) => tk = new Tokenizer(input);
+    Parser(Tokenizer tokenizer, ParseOptions options)
+    {
+        tk = tokenizer;
+        Scripting = options.Scripting;
+        host = options.ScriptHost;
+        declarativeShadowRoots = options.DeclarativeShadowRoots;
+    }
 
     // ---- entry points --------------------------------------------------------------------------
 
     public static Document Parse(string html, bool scripting = true) => Parse(html, scripting, out _);
 
-    public static Document Parse(string html, bool scripting, out List<string> errors)
+    public static Document Parse(string html, bool scripting, out List<string> errors) =>
+        Parse(html, new ParseOptions { Scripting = scripting }, out errors);
+
+    public static Document Parse(string html, ParseOptions options, out List<string> errors)
     {
-        var p = new Parser(html) { Scripting = scripting };
+        var p = new Parser(new Tokenizer(html), options);
+        p.Run();
+        errors = p.Errors;
+        return p.doc;
+    }
+
+    /// <summary>
+    /// Parses text as it is read, so the markup itself is never held in memory whole (the resulting tree
+    /// still is). Use <see cref="ParseStream(Stream, string?, ParseOptions?)"/> for bytes.
+    /// </summary>
+    public static Document Parse(TextReader reader, ParseOptions? options = null) => Parse(reader, options, out _);
+
+    public static Document Parse(TextReader reader, ParseOptions? options, out List<string> errors)
+    {
+        var p = new Parser(new Tokenizer(reader), options ?? ParseOptions.Default);
         p.Run();
         errors = p.Errors;
         return p.doc;
@@ -83,30 +159,91 @@ public sealed partial class Parser
     public static Document ParseBytes(byte[] bytes, string? transportCharset, bool scripting,
                                       out string encodingUsed, out List<string> errors)
     {
-        var sniffed = Sniffing.Sniff(bytes, transportCharset);
-        var name = sniffed.Name;
+        var doc = ParseStream(new MemoryStream(bytes, writable: false), transportCharset,
+                              new ParseOptions { Scripting = scripting }, out var info);
+        encodingUsed = info.Encoding;
+        errors = info.Errors;
+        return doc;
+    }
 
-        for (var attempt = 0; ; attempt++)
+    public static Document ParseFile(string path, string? transportCharset = null, bool scripting = true)
+    {
+        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 4096, FileOptions.SequentialScan);
+        return ParseStream(stream, transportCharset, new ParseOptions { Scripting = scripting });
+    }
+
+    /// <summary>
+    /// Parses a byte stream as it is read: sniffs the encoding from the first 1024 bytes (BOM, transport
+    /// charset, prescan, fallback), then decodes a buffer at a time, so the markup is never held in memory
+    /// whole (the resulting tree still is). The stream is read to its end and not closed.
+    /// </summary>
+    public static Document ParseStream(Stream stream, string? transportCharset = null, ParseOptions? options = null) =>
+        ParseStream(stream, transportCharset, options, out _);
+
+    /// <summary>
+    /// As <see cref="ParseStream(Stream, string?, ParseOptions?)"/>, also reporting the encoding used.
+    /// A &lt;meta&gt; that names another encoding while the sniffed one is only tentative is the spec's
+    /// "change the encoding" step: a seekable stream is parsed again from where it started; otherwise the
+    /// decoder is switched in place if every byte so far was ASCII; otherwise the request is ignored and
+    /// <see cref="StreamParseInfo.EncodingChangeIgnored"/> says so.
+    /// </summary>
+    public static Document ParseStream(Stream stream, string? transportCharset, ParseOptions? options,
+                                       out StreamParseInfo info)
+    {
+        options ??= ParseOptions.Default;
+        var start = stream.CanSeek ? stream.Position : 0;
+        var prefix = ReadPrefix(stream);
+        var sniffed = Sniffing.Sniff(prefix, transportCharset);
+        var name = sniffed.Name;
+        var tentative = sniffed.Confidence == EncodingConfidence.Tentative;
+
+        while (true)
         {
-            var parser = new Parser(HtmlEncoding.Decode(bytes, name)) { Scripting = scripting };
+            var reader = new DecodingReader(stream, prefix, name);
+            var parser = new Parser(new Tokenizer(reader), options);
+            string? restartWith = null;
+            var ignored = false;
+
+            if (tentative)
+                parser.OnEncodingRequest = requested =>
+                {
+                    if (ChangeEncoding(requested, reader.EncodingName) is not { } changed) return false;
+                    if (stream.CanSeek) { restartWith = changed; return true; }
+                    if (!reader.TrySwitch(changed)) ignored = true;
+                    return false;
+                };
+
             parser.Run();
 
-            if (attempt == 0 && sniffed.Confidence == EncodingConfidence.Tentative
-                && parser.RequestedEncoding is { } requested
-                && ChangeEncoding(requested, name) is { } changed)
+            if (restartWith is not null)
             {
-                name = changed;
+                // The encoding is now certain: the re-parse does not consider another change.
+                stream.Position = start;
+                prefix = ReadPrefix(stream);
+                name = restartWith;
+                tentative = false;
                 continue;
             }
 
-            encodingUsed = name;
-            errors = parser.Errors;
+            info = new StreamParseInfo(reader.EncodingName, ignored, parser.Errors);
             return parser.doc;
         }
     }
 
-    public static Document ParseFile(string path, string? transportCharset = null, bool scripting = true) =>
-        ParseBytes(File.ReadAllBytes(path), transportCharset, scripting);
+    /// <summary>The first <see cref="Sniffing.PrescanLimit"/> bytes, or fewer if the stream ends first.</summary>
+    static byte[] ReadPrefix(Stream stream)
+    {
+        var buffer = new byte[Sniffing.PrescanLimit];
+        var n = 0;
+        while (n < buffer.Length)
+        {
+            var read = stream.Read(buffer, n, buffer.Length - n);
+            if (read <= 0) break;
+            n += read;
+        }
+        if (n < buffer.Length) Array.Resize(ref buffer, n);
+        return buffer;
+    }
 
     /// <summary>Spec: "change the encoding". Returns the encoding to re-parse with, or null to keep the current one.</summary>
     internal static string? ChangeEncoding(string requested, string current)
@@ -122,9 +259,12 @@ public sealed partial class Parser
     public static List<Node> ParseFragment(string html, Element contextElement, bool scripting = true) =>
         ParseFragment(html, contextElement, scripting, out _);
 
-    public static List<Node> ParseFragment(string html, Element contextElement, bool scripting, out List<string> errors)
+    public static List<Node> ParseFragment(string html, Element contextElement, bool scripting, out List<string> errors) =>
+        ParseFragment(html, contextElement, new ParseOptions { Scripting = scripting }, out errors);
+
+    public static List<Node> ParseFragment(string html, Element contextElement, ParseOptions options, out List<string> errors)
     {
-        var p = new Parser(html) { Scripting = scripting };
+        var p = new Parser(new Tokenizer(html), options);
         p.InitFragment(contextElement);
         p.Run();
         errors = p.Errors;
@@ -157,29 +297,6 @@ public sealed partial class Parser
         ResetInsertionMode();
     }
 
-    void Run()
-    {
-        foreach (var token in tk.Run())
-        {
-            var t = token;
-            if (ignoreNextLf)
-            {
-                ignoreNextLf = false;
-                if (t.Kind == TokenKind.Character && t.Data == "\n") continue;
-            }
-
-            ack = false;
-            do { reprocess = false; Dispatch(t); } while (reprocess);
-            if (t.SelfClosing && !ack) Error("non-void-html-element-start-tag-with-trailing-solidus");
-            if (stopped) break;
-
-            // The tokenizer has not read past this token yet, so CDATA support can still be set for it.
-            tk.AllowCdata = open.Count > 0 && AdjustedCurrentNode.Namespace != Ns.Html;
-        }
-
-        UpdateSelectedContents();
-    }
-
     /// <summary>
     /// A select's selected option mirrors its children into the select's selectedcontent element
     /// (spec: the option element's "children parsed" steps). Run once the tree is complete, since the
@@ -208,7 +325,7 @@ public sealed partial class Parser
         var adjusted = open.Count == 0 ? null : AdjustedCurrentNode;
         var useHtmlRules =
             adjusted is null
-            || adjusted.Namespace == Ns.Html
+            || ParserNamespace(adjusted) == Ns.Html
             || (IsMathMlTextIntegrationPoint(adjusted) && t.Kind == TokenKind.StartTag && t.Data is not ("mglyph" or "malignmark"))
             || (IsMathMlTextIntegrationPoint(adjusted) && t.Kind == TokenKind.Character)
             || (adjusted.Namespace == Ns.MathML && adjusted.Name == "annotation-xml"
@@ -307,15 +424,19 @@ public sealed partial class Parser
         {
             var lastTemplate = open.FindLastIndex(e => e.Is("template"));
             var lastTable = open.FindLastIndex(e => e.Is("table"));
-            if (lastTemplate >= 0 && (lastTable < 0 || lastTemplate > lastTable))
-                return (open[lastTemplate].Content!, null);
-            if (lastTable < 0) return (open[0], null);           // fragment case
-            if (open[lastTable].Parent is not null) return (open[lastTable].Parent!, open[lastTable]);
-            parent = open[lastTable - 1];
+            if (lastTemplate >= 0 && (lastTable < 0 || lastTemplate > lastTable)) parent = open[lastTemplate];
+            else if (lastTable < 0) return (open[0], null);      // fragment case
+            else if (open[lastTable].Parent is not null) return (open[lastTable].Parent!, open[lastTable]);
+            else parent = open[lastTable - 1];
         }
 
-        if (parent is Element { Content: not null } tpl) return (tpl.Content, null);
-        return (parent, before);
+        if (parent is not Element { Content: not null } tpl) return (parent, before);
+
+        // spec: a template's children go into its contents, or, while it patches, to where it patches
+        // (before the end marker while that is still there).
+        if (tpl.InsertionTarget is not { } patchTarget) return (tpl.Content, null);
+        if (tpl.InsertionEnd is { } end && end.Parent == patchTarget) return (patchTarget, end);
+        return (patchTarget, null);
     }
 
     Element CreateElementForToken(Token t, string ns, Node intendedParent)
@@ -342,9 +463,23 @@ public sealed partial class Parser
     {
         var place = AppropriatePlace();
         var e = CreateElementForToken(t, ns, place.Parent);
-        place.Parent.InsertBefore(e, place.Before);
+        InsertIfPossible(place, e);
         open.Add(e);
         return e;
+    }
+
+    /// <summary>
+    /// Spec: "if it is possible to insert element at the adjusted insertion location". It always is, unless
+    /// a script has moved things so that the location is the Document itself, which may hold one element.
+    /// The element still goes on the stack of open elements.
+    /// </summary>
+    static void InsertIfPossible((Node Parent, Node? Before) place, Element e)
+    {
+        if (place.Parent is Document d && d.Children.Exists(c => c is Element)) return;
+        if (place.Before is not null && place.Before.Parent != place.Parent) return;
+        for (Node? n = place.Parent; n is not null; n = n.Parent is { } up ? up : (n as ShadowRoot)?.Host)
+            if (n == e) return;                                 // would make a cycle
+        place.Parent.InsertBefore(e, place.Before);
     }
 
     void InsertCharacters(string s)
@@ -425,8 +560,26 @@ public sealed partial class Parser
 
     // ---- active formatting elements (13.2.4.3) ----------------------------------------------------------
 
+    // spec: an entry in the list of active formatting elements remembers "the token for which the element
+    // was created". Reconstruction, the adoption agency and the Noah's Ark clause work from that token's
+    // attributes, which a script may since have changed on the element itself.
+    readonly Dictionary<Element, List<Attr>> formattingTokens = new();
+
+    List<Attr> TokenAttributes(Element e) => formattingTokens.TryGetValue(e, out var a) ? a : e.Attributes;
+
+    /// <summary>Spec: "create an element for the token for which the element entry was created".</summary>
+    Element CreateFromFormattingToken(Element entry)
+    {
+        var attrs = TokenAttributes(entry);
+        var e = new Element(entry.Name, entry.Namespace) { Form = entry.Form };
+        foreach (var a in attrs) e.AddAttribute(a);
+        formattingTokens[e] = attrs;
+        return e;
+    }
+
     void PushFormatting(Element e)
     {
+        formattingTokens[e] = new List<Attr>(e.Attributes);
         var count = 0;
         for (var i = formatting.Count - 1; i >= 0; i--)
         {
@@ -441,9 +594,12 @@ public sealed partial class Parser
         formatting.Add(e);
     }
 
-    static bool SameAttributes(Element a, Element b) =>
-        a.Attributes.Count == b.Attributes.Count
-        && a.Attributes.All(x => b.Attributes.Any(y => y.QualifiedName == x.QualifiedName && y.Value == x.Value));
+    bool SameAttributes(Element a, Element b)
+    {
+        var x = TokenAttributes(a);
+        var y = TokenAttributes(b);
+        return x.Count == y.Count && x.All(p => y.Any(q => q.QualifiedName == p.QualifiedName && q.Value == p.Value));
+    }
 
     void ReconstructFormatting()
     {
@@ -464,9 +620,8 @@ public sealed partial class Parser
     Element CloneForInsertion(Element source)
     {
         var place = AppropriatePlace();
-        var clone = new Element(source.Name, source.Namespace) { Form = source.Form };
-        foreach (var a in source.Attributes) clone.AddAttribute(a);
-        place.Parent.InsertBefore(clone, place.Before);
+        var clone = CreateFromFormattingToken(source);
+        InsertIfPossible(place, clone);
         open.Add(clone);
         return clone;
     }
@@ -507,16 +662,168 @@ public sealed partial class Parser
         mode = Mode.InBody;
     }
 
-    void PushTemplateMode()
+    /// <summary>
+    /// Spec: "push a template insertion mode". The namespace is that of the template's contents, not of its
+    /// parent: a template in an integration point such as foreignObject still holds HTML.
+    /// </summary>
+    void PushTemplateMode(string contentNamespace)
     {
-        // The namespace of the template's contents decides the mode; only HTML content uses "in template".
-        var ns = open.Count > 1 ? open[^2].Namespace : Ns.Html;
-        var m = ns == Ns.Html ? Mode.InTemplate : Mode.InBody;
+        var m = contentNamespace == Ns.Html ? Mode.InTemplate : Mode.InBody;
         templateModes.Add(m);
         mode = m;
     }
 
     void StopParsing() => stopped = true;
+
+    readonly bool declarativeShadowRoots;
+
+    /// <summary>
+    /// Spec 13.2.6.4.4 "in head", a start tag whose tag name is "template": creating the element and deciding
+    /// what it becomes. With declarative shadow roots allowed, shadowrootmode="open" or "closed" makes its
+    /// contents a shadow root of the current node. Otherwise a for attribute naming a &lt;?marker&gt; or
+    /// &lt;?start&gt; processing instruction patches its contents into place there. Either way the template is
+    /// only pushed on the stack, never inserted; failing both, it is an ordinary template.
+    /// </summary>
+    Element InsertTemplate(Token t)
+    {
+        string? Attr(string name) => t.Attrs?.Find(a => a.Name == name).Value;
+
+        // spec: the current node, not the adjusted current node, "so that in the fragment case a top-level
+        // template element never attaches a shadow root to the parser's fragment context element".
+        var host = CurrentNode;
+        var hostIsRoot = host == open[0];
+        var place = AppropriatePlace();
+        var template = CreateElementForToken(t, Ns.Html, place.Parent);
+        open.Add(template);
+
+        var shadowMode = Attr("shadowrootmode")?.ToLowerInvariant();
+        if (shadowMode is "open" or "closed")
+        {
+            // A host that already has a shadow root, or cannot have one ("attach a shadow root" throws),
+            // gets an ordinary template instead.
+            if (!declarativeShadowRoots || hostIsRoot || host.ShadowRoot is not null || !host.CanHostShadowRoot)
+            {
+                template.Content = new DocumentFragment();
+                InsertIfPossible(place, template);
+                return template;
+            }
+
+            var shadow = host.AttachShadow(shadowMode,
+                clonable: Attr("shadowrootclonable") is not null,
+                serializable: Attr("shadowrootserializable") is not null,
+                delegatesFocus: Attr("shadowrootdelegatesfocus") is not null,
+                slotAssignment: string.Equals(Attr("shadowrootslotassignment"), "manual", StringComparison.OrdinalIgnoreCase) ? "manual" : "named");
+            shadow.Declarative = true;
+            template.Content = shadow;
+            return template;
+        }
+
+        template.Content = new DocumentFragment();
+        if (Attr("for") is null)
+        {
+            InsertIfPossible(place, template);
+            return template;
+        }
+
+        var (scope, referenceChild) = place;
+        if (referenceChild is not null && referenceChild.Parent != scope) return template;
+
+        // spec: "to support patching head with a template inside body, without allowing a fragment parser
+        // targeting body to patch head".
+        if (scope is Element { Parent: Element { Parent: Document } html } body && body.Is("body") && html.Is("html")
+            && html.Children.Find(c => c is Element { Namespace: Ns.Html, Name: "body" or "frameset" }) == body
+            && open.Contains(body))
+            scope = html;
+
+        if (!PrepareContentPatching(scope, template)) InsertIfPossible(place, template);
+        return template;
+    }
+
+    /// <summary>Spec (4.12.3): "prepare content patching" — finds the markers and clears the range between them.</summary>
+    bool PrepareContentPatching(Node scope, Element template)
+    {
+        // (Looking up a custom element definition for "template" with an is value always fails here: there
+        // are no custom element definitions.)
+        var markerName = template["for"]!;
+        if (markerName.Length == 0) return false;
+
+        var (start, end) = FindMarkers(scope, markerName);
+        if (start is null) return false;
+
+        Node? patchTarget = start.Parent;
+        // Our fragment parser collects the fragment under its own html element, standing in for the spec's
+        // host-less DocumentFragment: both mean the fragment context element here.
+        if ((patchTarget is DocumentFragment and not ShadowRoot) || (Fragment && patchTarget == open[0]))
+            patchTarget = context;
+        if (patchTarget is Element p && (IsMathMlTextIntegrationPoint(p) || (p.Namespace == Ns.MathML && p.Name == "annotation-xml")))
+            return false;
+
+        template.InsertionTarget = start.Parent;
+        template.InsertionStart = start;
+        template.InsertionEnd = end;
+        template.TemplateContentNamespace = ResolveParserContextNamespace(patchTarget);
+        if (start == end) return true;
+
+        var removed = new List<Node>();
+        for (var n = NextSibling(start); n is not null && n != end; n = NextSibling(n)) removed.Add(n);
+        foreach (var n in removed)
+            if (n.Parent is not null) n.Remove();
+        return true;
+    }
+
+    static Node? NextSibling(Node n)
+    {
+        var siblings = n.Parent?.Children;
+        if (siblings is null) return null;
+        var i = siblings.IndexOf(n);
+        return i + 1 < siblings.Count ? siblings[i + 1] : null;
+    }
+
+    /// <summary>
+    /// Spec (4.12.3): "find markers" — the first &lt;?marker name=…&gt;, or &lt;?start name=…&gt; with the
+    /// &lt;?end&gt; that closes it among its following siblings (start/end pairs nest), in tree order.
+    /// </summary>
+    static (ProcessingInstruction? Start, ProcessingInstruction? End) FindMarkers(Node scope, string name)
+    {
+        // DOM descendants: template contents and shadow trees are not part of them.
+        foreach (var child in scope.Children)
+        {
+            if (child is ProcessingInstruction pi && pi.GetAttribute("name") == name)
+            {
+                if (pi.Target == "marker") return (pi, pi);
+                if (pi.Target == "start")
+                {
+                    var nesting = 0;
+                    for (var sibling = NextSibling(pi); sibling is not null; sibling = NextSibling(sibling))
+                    {
+                        if (sibling is not ProcessingInstruction spi) continue;
+                        if (spi.Target == "start") nesting++;
+                        if (spi.Target == "end")
+                        {
+                            if (nesting == 0) return (pi, spi);
+                            nesting--;
+                        }
+                    }
+                    return (pi, null);          // no <?end>: the range runs to the end of the parent
+                }
+            }
+            if (FindMarkers(child, name) is { Start: not null } found) return found;
+        }
+        return (null, null);
+    }
+
+    /// <summary>Spec: "the parser namespace" of an element — for a template, the namespace of what it patches into.</summary>
+    static string ParserNamespace(Element e) => e.Is("template") ? e.TemplateContentNamespace : e.Namespace;
+
+    /// <summary>Spec: "resolve a parser context namespace".</summary>
+    static string ResolveParserContextNamespace(Node? node)
+    {
+        if (node is ShadowRoot shadow) node = shadow.Host;
+        if (node is not Element e) return Ns.Html;
+        if (e.Is("template")) return e.TemplateContentNamespace;
+        if (IsHtmlIntegrationPoint(e)) return Ns.Html;
+        return e.Namespace is Ns.Svg or Ns.MathML ? e.Namespace : Ns.Html;
+    }
 
     static bool IsWhitespace(string s) => s.All(c => c is '\t' or '\n' or '\f' or '\r' or ' ');
 }
